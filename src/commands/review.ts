@@ -118,6 +118,124 @@ export function resolveExplicitTarget(
   return { repo: options.repo };
 }
 
+// ---------------------------------------------------------------------------
+// Diff preparation for the reviewer
+// ---------------------------------------------------------------------------
+
+/** File paths whose hunks are stripped before review: lockfiles are
+ * auto-generated, unreviewable, and — critically — GitHub orders diff hunks
+ * alphabetically, so a ~190KB `package-lock.json` hunk lands BEFORE every
+ * `src/…` hunk and could consume a byte cap entirely (PR #41). */
+const LOCKFILE_PATTERNS = [
+  /package-lock\.json$/,
+  /npm-shrinkwrap\.json$/,
+  /pnpm-lock\.yaml$/,
+  /composer\.lock$/,
+  /\.lock$/, // yarn.lock, Gemfile.lock, poetry.lock, Cargo.lock, …
+];
+
+function isLockfile(path: string): boolean {
+  return LOCKFILE_PATTERNS.some((p) => p.test(path));
+}
+
+/** Diff cap for what reaches the reviewer. The old hard-coded 24000 was
+ * smaller than one moderate feature PR; 96KB keeps large diffs well inside
+ * the reviewer model's context while covering realistic feature PRs. */
+export const DEFAULT_DIFF_CAP_BYTES = 96_000;
+
+interface ParsedHunk {
+  path: string;
+  content: string;
+}
+
+/** Split a unified diff into per-file hunks. A hunk starts at a
+ * `diff --git ` line; the file path is taken from the `+++ b/…` line when
+ * present (handles renames), falling back to the `--- a/…` line, then to the
+ * `diff --git a/… b/…` header itself. If the input contains no `diff --git`
+ * line at all (defensive — e.g. an empty or degenerate response), it is
+ * treated as a single non-lockfile hunk and passed through unchanged. */
+function parseHunks(diff: string): ParsedHunk[] {
+  const lines = diff.split("\n");
+  const starts: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].startsWith("diff --git ")) starts.push(i);
+  }
+  if (starts.length === 0) {
+    return [{ path: "", content: diff }];
+  }
+  const hunks: ParsedHunk[] = [];
+  for (let s = 0; s < starts.length; s++) {
+    const content = lines.slice(starts[s], s + 1 < starts.length ? starts[s + 1] : lines.length).join("\n");
+    const header = lines[starts[s]];
+    let path = "";
+    for (const line of lines.slice(starts[s], starts[s] + 6)) {
+      const plus = line.match(/^\+\+\+ b\/(.+)$/);
+      if (plus) {
+        path = plus[1];
+        break;
+      }
+      const minus = line.match(/^--- a\/(.+)$/);
+      if (minus) {
+        path = minus[1];
+        break;
+      }
+    }
+    if (!path) {
+      const m = header.match(/^diff --git a\/(.+) b\/(.+)$/);
+      if (m) path = m[2];
+    }
+    hunks.push({ path, content });
+  }
+  return hunks;
+}
+
+/** Prepare a raw PR diff for the reviewer prompt:
+ *
+ * 1. Strip lockfile hunks (they are not reviewable signal) and note which
+ *    paths were elided, so the reviewer knows they exist but were omitted.
+ * 2. If the remaining diff still exceeds `capBytes`, truncate it and append
+ *    an explicit marker (`[… diff truncated, N more bytes omitted]`) so the
+ *    reviewer can tell it saw a partial diff instead of confidently
+ *    reviewing an invisible subset.
+ *
+ * Pure function — no I/O, no logging. Edge cases: an empty diff returns
+ * empty; a cap of 0 or less returns only the note/markers; a diff consisting
+ * solely of lockfile hunks returns the elision note plus an explicit
+ * "everything was lockfiles" marker. */
+export function prepareDiffForReviewer(diff: string, capBytes: number = DEFAULT_DIFF_CAP_BYTES): string {
+  if (diff.length === 0) return diff;
+
+  const hunks = parseHunks(diff);
+  const reviewable: string[] = [];
+  const lockfilePaths: string[] = [];
+  for (const hunk of hunks) {
+    if (isLockfile(hunk.path)) {
+      lockfilePaths.push(hunk.path);
+    } else {
+      reviewable.push(hunk.content);
+    }
+  }
+
+  const notes: string[] = [];
+  if (lockfilePaths.length > 0) {
+    notes.push(`[Lockfile hunks omitted: ${lockfilePaths.join(", ")}]`);
+    if (reviewable.length === 0) {
+      notes.push("[All hunks were lockfiles and have been omitted]");
+      return notes.join("\n");
+    }
+  }
+
+  let body = reviewable.join("\n");
+  if (capBytes > 0 && body.length > capBytes) {
+    const omitted = body.length - capBytes;
+    body = body.slice(0, capBytes) + `\n[… diff truncated, ${omitted} more bytes omitted]`;
+  } else if (capBytes <= 0) {
+    notes.push(`[… diff truncated, ${body.length} more bytes omitted]`);
+    body = "";
+  }
+  return body === "" ? notes.join("\n") : [...notes, body].join("\n");
+}
+
 const REVIEW_PROMPT = `You are an autonomous code reviewer. Review this pull request thoroughly. Be skeptical. After your analysis, end with exactly VERDICT: ACCEPT or VERDICT: REJECT.
 
 Check for:
@@ -127,6 +245,7 @@ Check for:
 - Type safety: are interfaces well-typed without being brittle?
 - Formatting: was the project's fix/lint command run?
 - Coding standards: no skipped tests on new features, clean interfaces.
+- Lockfile hunks (package-lock.json, *.lock, …) are elided and long diffs are truncated — both are flagged with bracketed markers in the diff. If a truncation marker is present, review the visible portion only and say explicitly that you saw a truncated diff.
 
 If you reject, list specific, actionable findings.`;
 
@@ -304,7 +423,7 @@ export async function runReview(config: AgentConfig, options: {
       config,
       role: "reviewer",
       cwd: process.cwd(),
-      prompt: `Review this pull request:\n\n# PR #${pr.number}: ${pr.title}\nBase: ${pr.baseRefName}\nHead: ${pr.headRefName}\n\n# PR description\n${pr.body ?? "(none)"}\n\n# Diff\n${prDiff.slice(0, 24000)}\n\n${REVIEW_PROMPT}${options.pr ? EXPLICIT_PR_NOTE : ""}`,
+      prompt: `Review this pull request:\n\n# PR #${pr.number}: ${pr.title}\nBase: ${pr.baseRefName}\nHead: ${pr.headRefName}\n\n# PR description\n${pr.body ?? "(none)"}\n\n# Diff\n${prepareDiffForReviewer(prDiff)}\n\n${REVIEW_PROMPT}${options.pr ? EXPLICIT_PR_NOTE : ""}`,
       tools: [], // Read-only — the reviewer only inspects the diff.
       systemAppend: "You are an autonomous code reviewer. Be skeptical. Review the diff only.",
       sessionName: `review-pr-${pr.number}`,

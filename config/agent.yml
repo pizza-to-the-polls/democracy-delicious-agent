@@ -52,6 +52,15 @@ models:
         thinking: high
 
 repositories:
+  pizza-to-the-polls/democracy-delicious-agent:
+    nodeVersion: "24"
+    # Self-work execution gate (epic #30 cloud-dispatch): mirror the repo's own
+    # CI (.github/workflows — node 24, tsc --noEmit, npm test). No lint script
+    # in this repo; npm test runs the src/**/*.test.ts suite directly.
+    checks:
+      full:
+        - npx tsc --noEmit -p tsconfig.json
+        - npm test
   pizza-to-the-polls/feedflag:
     nodeVersion: "22"
     checks:

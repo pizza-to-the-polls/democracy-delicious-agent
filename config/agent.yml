@@ -155,3 +155,14 @@ dispatch:
   pollIntervalSeconds: 60
   bullBoardEnabled: false
   bullBoardPort: 4190
+  # Election freeze-window policy (issue #35, docs/freeze-window-policy.md):
+  # while enabled, every declared window whose span encloses the current time
+  # halts dispatching entirely (no poll, no enqueue, no worker launches). The
+  # dispatcher process stays alive so the dead-man heartbeat keeps flowing.
+  # All times are UTC ISO-8601. Uncomment to declare a freeze:
+  # freezeWindow:
+  #   enabled: true
+  #   windows:
+  #     - label: 2026 general election
+  #       start: "2026-11-03T00:00:00.000Z"
+  #       end: "2026-11-04T12:00:00.000Z"

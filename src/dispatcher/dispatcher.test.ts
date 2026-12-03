@@ -12,7 +12,13 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { runDispatchCycle, buildDispatcher } from "./dispatcher.js";
+import {
+  runDispatchCycle,
+  buildDispatcher,
+  isInFreezeWindow,
+  resolveDispatchConfig,
+  type FreezeWindowConfig,
+} from "./dispatcher.js";
 import { StubEcsTaskLauncher } from "./consumer.js";
 import { InProcessQueue, createDispatchQueue } from "./queue.js";
 import { InMemoryDispatchStore } from "./store.js";
@@ -72,6 +78,7 @@ interface BuildOptions {
   cap?: number;
   launcher?: StubEcsTaskLauncher;
   log?: (message: string) => void;
+  freezeWindow?: FreezeWindowConfig;
 }
 
 async function buildComponents(options: BuildOptions) {
@@ -81,7 +88,11 @@ async function buildComponents(options: BuildOptions) {
   return buildDispatcher(
     {
       ...config,
-      dispatch: { ...dispatchDefaults, concurrencyCap: options.cap ?? 2 },
+      dispatch: {
+        ...dispatchDefaults,
+        concurrencyCap: options.cap ?? 2,
+        freezeWindow: options.freezeWindow ?? { enabled: false, windows: [] },
+      },
     },
     {
       client: mockClient(options.issues),
@@ -271,6 +282,165 @@ describe("dispatcher — end-to-end (in-process)", () => {
         }),
       /#49 data plane/,
     );
+  });
+});
+
+describe("dispatcher — election freeze-window policy (issue #35)", () => {
+  /** Builds a UTC ISO-8601 window offset in minutes from now. */
+  function windowFromNow(startMinutes: number, endMinutes: number): FreezeWindowConfig["windows"][number] {
+    const now = Date.now();
+    return {
+      label: "test election",
+      start: new Date(now + startMinutes * 60_000).toISOString(),
+      end: new Date(now + endMinutes * 60_000).toISOString(),
+    };
+  }
+
+  it("isInFreezeWindow returns the reason when a window encloses now", () => {
+    const window = windowFromNow(-60, 60);
+    const resolved = resolveDispatchConfig({
+      ...config,
+      dispatch: { ...dispatchDefaults, freezeWindow: { enabled: true, windows: [window] } },
+    });
+    const reason = isInFreezeWindow(resolved);
+    assert.ok(reason);
+    assert.match(reason, /Freeze window active: test election/);
+  });
+
+  it("isInFreezeWindow returns null outside every window", () => {
+    const resolved = resolveDispatchConfig({
+      ...config,
+      dispatch: {
+        ...dispatchDefaults,
+        freezeWindow: { enabled: true, windows: [windowFromNow(-120, -60), windowFromNow(60, 120)] },
+      },
+    });
+    assert.equal(isInFreezeWindow(resolved), null);
+  });
+
+  it("isInFreezeWindow is fail-open: disabled config freezes nothing, empty window list freezes nothing, malformed dates are ignored", () => {
+    const active = windowFromNow(-60, 60);
+    const disabled = resolveDispatchConfig({
+      ...config,
+      dispatch: { ...dispatchDefaults, freezeWindow: { enabled: false, windows: [active] } },
+    });
+    assert.equal(isInFreezeWindow(disabled), null);
+
+    const empty = resolveDispatchConfig({
+      ...config,
+      dispatch: { ...dispatchDefaults, freezeWindow: { enabled: true, windows: [] } },
+    });
+    assert.equal(isInFreezeWindow(empty), null);
+
+    const malformed = resolveDispatchConfig({
+      ...config,
+      dispatch: {
+        ...dispatchDefaults,
+        freezeWindow: { enabled: true, windows: [{ label: "broken", start: "not-a-date", end: "also-not-a-date" }] },
+      },
+    });
+    assert.equal(isInFreezeWindow(malformed), null);
+  });
+
+  it("a freeze window inside its span skips the entire cycle: no rows, no enqueue, no launches", async () => {
+    const launcher = new StubEcsTaskLauncher();
+    const messages: string[] = [];
+    const components = await buildComponents({
+      issues: [{ number: 10, title: "Fix login" }],
+      launcher,
+      log: (m) => messages.push(m),
+      freezeWindow: { enabled: true, windows: [windowFromNow(-60, 60)] },
+    });
+
+    const exit = await runDispatchCycle(components);
+
+    assert.equal(exit, 0);
+    assert.equal(launcher.launched.length, 0);
+    assert.equal(await components.store.getBacklog(), 0);
+    const stats = await components.queue.stats();
+    assert.equal(stats.waiting, 0);
+    assert.ok(
+      messages.some((m) => /frozen — Freeze window active/.test(m)),
+      `expected a freeze log line, got: ${JSON.stringify(messages)}`,
+    );
+  });
+
+  it("the same window outside its span dispatches normally", async () => {
+    const launcher = new StubEcsTaskLauncher();
+    const components = await buildComponents({
+      issues: [{ number: 10, title: "Fix login" }],
+      launcher,
+      freezeWindow: { enabled: true, windows: [windowFromNow(60, 120)] },
+    });
+
+    const exit = await runDispatchCycle(components);
+
+    assert.equal(exit, 0);
+    assert.equal(launcher.launched.length, 1);
+    const recent = await components.store.listRecent(1);
+    assert.equal(recent[0]?.state, "succeeded");
+  });
+
+  it("enabled=false resumes dispatching even with an active window declared", async () => {
+    const launcher = new StubEcsTaskLauncher();
+    const components = await buildComponents({
+      issues: [{ number: 10, title: "Fix login" }],
+      launcher,
+      freezeWindow: { enabled: false, windows: [windowFromNow(-60, 60)] },
+    });
+
+    const exit = await runDispatchCycle(components);
+
+    assert.equal(exit, 0);
+    assert.equal(launcher.launched.length, 1);
+  });
+
+  it("enabled=true with no windows is a no-op, not a freeze", async () => {
+    const launcher = new StubEcsTaskLauncher();
+    const components = await buildComponents({
+      issues: [{ number: 10, title: "Fix login" }],
+      launcher,
+      freezeWindow: { enabled: true, windows: [] },
+    });
+
+    const exit = await runDispatchCycle(components);
+
+    assert.equal(exit, 0);
+    assert.equal(launcher.launched.length, 1);
+  });
+
+  it("with multiple windows, only the active one freezes — the rest stay inert", async () => {
+    const launcher = new StubEcsTaskLauncher();
+    const messages: string[] = [];
+    const components = await buildComponents({
+      issues: [{ number: 10, title: "Fix login" }],
+      launcher,
+      log: (m) => messages.push(m),
+      freezeWindow: {
+        enabled: true,
+        windows: [windowFromNow(-300, -120), windowFromNow(-60, 60), windowFromNow(120, 300)],
+      },
+    });
+
+    const exit = await runDispatchCycle(components);
+
+    assert.equal(exit, 0);
+    assert.equal(launcher.launched.length, 0);
+    assert.ok(messages.some((m) => /Freeze window active/.test(m)));
+  });
+
+  it("freeze also halts dry-run cycles (a halt means halt)", async () => {
+    const launcher = new StubEcsTaskLauncher();
+    const components = await buildComponents({
+      issues: [{ number: 10, title: "Fix login" }],
+      launcher,
+      freezeWindow: { enabled: true, windows: [windowFromNow(-60, 60)] },
+    });
+
+    const exit = await runDispatchCycle(components, { dryRun: true });
+
+    assert.equal(exit, 0);
+    assert.equal(await components.store.getBacklog(), 0);
   });
 });
 

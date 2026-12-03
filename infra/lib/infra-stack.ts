@@ -1,4 +1,4 @@
-import { RemovalPolicy, Stack, type StackProps } from "aws-cdk-lib";
+import { ArnFormat, RemovalPolicy, Stack, type StackProps } from "aws-cdk-lib";
 import {
   InterfaceVpcEndpoint,
   InterfaceVpcEndpointAwsService,
@@ -107,7 +107,7 @@ export class InfraStack extends Stack {
 
     const endpointSubnets: SubnetSelection = { subnetType: SubnetType.PRIVATE_ISOLATED };
     const endpoints = [
-      { id: "EcrApiEndpoint", service: InterfaceVpcEndpointAwsService.ECR_API },
+      { id: "EcrApiEndpoint", service: InterfaceVpcEndpointAwsService.ECR },
       { id: "EcrDockerEndpoint", service: InterfaceVpcEndpointAwsService.ECR_DOCKER },
       { id: "SecretsManagerEndpoint", service: InterfaceVpcEndpointAwsService.SECRETS_MANAGER },
       { id: "CloudWatchLogsEndpoint", service: InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS },
@@ -171,7 +171,12 @@ export class InfraStack extends Stack {
         "ECS agent role for cloud-dispatch: pulls the worker image from ECR and writes container logs to CloudWatch.",
     });
 
+    // Secrets Manager ARNs join resource and name with a COLON
+    // (arn:...:secret:NAME — confirmed against live ARNs in the account),
+    // which is formatArn's COLON_RESOURCE_NAME format, not the default
+    // slash join.
     const secretArnPrefix = Stack.of(this).formatArn({
+      arnFormat: ArnFormat.COLON_RESOURCE_NAME,
       service: "secretsmanager",
       resource: "secret",
       resourceName: `${DISPATCH_SECRETS_PREFIX}*`,

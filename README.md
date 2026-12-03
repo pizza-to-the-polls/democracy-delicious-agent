@@ -218,7 +218,9 @@ npm run synth   # cdk synth (no credentials or deployment required)
 npm test        # CDK assertion tests
 ```
 
-The stack targets `us-west-2` and contains: a private-isolated VPC (no NAT, no public subnets) with VPC endpoints for ECR, Secrets Manager, and CloudWatch Logs; a Fargate ECS cluster (`cloud-dispatch`); an immutable ECR repository for the worker image; least-privilege IAM (execution role, shared task role, per-class worker role placeholder — Secrets Manager reads scoped to `ptp/prod/dispatch/*`); the `/dispatch/worker` and `/dispatch/dispatcher` log groups; and an SSM parameter (`/ptp/infra/cloud-dispatch/vpc-id`) for downstream stacks.
+The stack targets `us-west-2` and contains: a private-isolated VPC (no NAT, no public subnets) with VPC endpoints for ECR, Secrets Manager, and CloudWatch Logs; a Fargate ECS cluster (`cloud-dispatch`); an immutable ECR repository for the worker image; least-privilege IAM (execution role, shared task role, per-class worker role placeholder — Secrets Manager reads scoped to `ptp/prod/dispatch/*`); the `/dispatch/worker` and `/dispatch/dispatcher` log groups; the dispatch data plane — RDS Postgres 16 (`db.t4g.small`, single-AZ, 20GB gp3, 7-day automated snapshots, at-rest encrypted, deletion-protected) for the `dispatches` state machine and a single-AZ ElastiCache Redis 7 (`cache.t4g.small`, one node — the queue is derived replayable state) for BullMQ — plus non-secret connection metadata in SSM (`/ptp/infra/cloud-dispatch/{vpc-id,db-host,db-port,db-name,cache-host,cache-port}`).
+
+Data-plane security is enforced with security-group-to-security-group rules, never CIDRs: the Postgres and Redis security groups accept ingress only from the task, dispatcher, and ops-bastion security groups on their service ports, allow no outbound traffic, and nothing is publicly addressable. Secrets never touch SSM, env config, or git: the Postgres master credentials are CDK-generated into Secrets Manager, and the BullMQ connection string lives in the `ptp/prod/dispatch/redis-url` secret, populated by the human-gated deploy.
 
 Deploy is human-gated (ptp-admin): CI only synthesizes and assertion-tests the template. There are no secrets in code or stack outputs.
 
@@ -250,7 +252,7 @@ Implemented:
 - linked issue label management
 - test suite (59 tests, 0 failures)
 - bootstrap issue template
-- CDK infrastructure skeleton for cloud dispatch (`infra/`): VPC, ECS cluster, ECR, task roles, log groups — synth + assertion tests only, deploy remains human-gated
+- CDK infrastructure skeleton for cloud dispatch (`infra/`): VPC, ECS cluster, ECR, task roles, log groups, RDS Postgres 16 state-machine database, and single-AZ ElastiCache Redis 7 queue — synth + assertion tests only, deploy remains human-gated
 
 Not enabled yet:
 

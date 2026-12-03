@@ -9,5 +9,5 @@ new InfraStack(app, "CloudDispatchInfra", {
   // the human-gated pipeline, and synth works without credentials.
   env: { region: DISPATCH_REGION },
   description:
-    "Cloud dispatch foundation: VPC (private isolated + VPC endpoints), Fargate ECS cluster, ECR worker-image repository, least-privilege task roles, dispatch log groups.",
+    "Cloud dispatch foundation: VPC (private isolated + VPC endpoints), Fargate ECS cluster, ECR worker-image repository, least-privilege task roles, dispatch log groups, and the data plane (RDS Postgres 16 state machine + single-AZ Redis 7 queue).",
 });

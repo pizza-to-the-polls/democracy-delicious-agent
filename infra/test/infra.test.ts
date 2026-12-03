@@ -2,7 +2,23 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { App, type Stack } from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
-import { DISPATCH_REGION, InfraStack } from "../lib/infra-stack.js";
+import {
+  BASTION_SECURITY_GROUP_DESCRIPTION,
+  CACHE_SECURITY_GROUP_DESCRIPTION,
+  DISPATCH_CACHE_HOST_PARAMETER,
+  DISPATCH_CACHE_PORT_PARAMETER,
+  DISPATCH_DB_HOST_PARAMETER,
+  DISPATCH_DB_NAME_PARAMETER,
+  DISPATCH_DB_PORT_PARAMETER,
+  DISPATCH_DATABASE_NAME,
+  DISPATCH_SECRETS_PREFIX,
+  DISPATCHER_SECURITY_GROUP_DESCRIPTION,
+  DATABASE_SECURITY_GROUP_DESCRIPTION,
+  REDIS_URL_SECRET_ID,
+  TASK_SECURITY_GROUP_DESCRIPTION,
+  InfraStack,
+  DISPATCH_REGION,
+} from "../lib/infra-stack.js";
 
 /**
  * Synthesizes a fresh stack per test. No credentials and no network: CDK
@@ -256,4 +272,346 @@ test("publishes the dispatch VPC ID as an SSM parameter", () => {
       Type: "String",
     }),
   });
+});
+
+// ---------------------------------------------------------------------------
+// #32 data plane: RDS Postgres 16 (dispatch state machine) + ElastiCache Redis
+// 7 (BullMQ queue). Synth + assertions only — instance deploy is human-gated.
+// ---------------------------------------------------------------------------
+
+interface ResourceShape {
+  Properties?: Record<string, unknown>;
+}
+
+function resourceProperties(template: Template, resourceType: string): Record<string, unknown>[] {
+  return Object.values(template.findResources(resourceType)).map(
+    (resource) => (resource as ResourceShape).Properties ?? {},
+  );
+}
+
+/**
+ * Extracts the logical id a CloudFormation reference points at — handles
+ * `{Ref: id}`, `{Fn::GetAtt: [id, attr]}`, and plain strings.
+ */
+function referencedLogicalId(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object") {
+    const ref = (value as { Ref?: unknown })["Ref"];
+    if (typeof ref === "string") return ref;
+    const getAtt = (value as { "Fn::GetAtt"?: unknown })["Fn::GetAtt"];
+    if (Array.isArray(getAtt) && typeof getAtt[0] === "string") return getAtt[0];
+  }
+  return undefined;
+}
+
+function findSecurityGroup(
+  template: Template,
+  groupDescription: string,
+): { logicalId: string; props: Record<string, unknown> } {
+  for (const [logicalId, resource] of Object.entries(
+    template.findResources("AWS::EC2::SecurityGroup"),
+  )) {
+    const props = (resource as ResourceShape).Properties ?? {};
+    if (props["GroupDescription"] === groupDescription) {
+      return { logicalId, props };
+    }
+  }
+  throw new Error(`no security group with description: ${groupDescription}`);
+}
+
+/**
+ * Ingress rules targeting a security group, whether CDK inlined them into the
+ * SG resource or hoisted them into standalone AWS::EC2::SecurityGroupIngress
+ * resources.
+ */
+function ingressRulesFor(template: Template, sgLogicalId: string): Record<string, unknown>[] {
+  const rules: Record<string, unknown>[] = [];
+  for (const sg of resourceProperties(template, "AWS::EC2::SecurityGroup")) {
+    for (const rule of (sg["SecurityGroupIngress"] ?? []) as Record<string, unknown>[]) {
+      if (referencedLogicalId(rule["SourceSecurityGroupId"]) === sgLogicalId) {
+        rules.push(rule);
+      }
+    }
+  }
+  for (const resource of Object.values(template.findResources("AWS::EC2::SecurityGroupIngress"))) {
+    const props = (resource as ResourceShape).Properties ?? {};
+    if (referencedLogicalId(props["GroupId"]) === sgLogicalId) {
+      rules.push(props);
+    }
+  }
+  return rules;
+}
+
+/**
+ * Asserts the given subnets are private-isolated: not public-addressable and
+ * with no internet-facing route (no internet gateway, no NAT gateway) on
+ * their route tables.
+ */
+function assertSubnetsAreIsolated(template: Template, subnetLogicalIds: string[]): void {
+  const subnets = template.findResources("AWS::EC2::Subnet");
+  const routeTableBySubnet = new Map<string, string>();
+  for (const assoc of Object.values(
+    template.findResources("AWS::EC2::SubnetRouteTableAssociation"),
+  )) {
+    const props = (assoc as ResourceShape).Properties ?? {};
+    const subnetId = referencedLogicalId(props["SubnetId"]);
+    const routeTableId = referencedLogicalId(props["RouteTableId"]);
+    if (subnetId && routeTableId) routeTableBySubnet.set(subnetId, routeTableId);
+  }
+  const routeTables = template.findResources("AWS::EC2::RouteTable");
+
+  for (const id of subnetLogicalIds) {
+    const subnet = subnets[id] as ResourceShape | undefined;
+    assert.ok(subnet, `expected subnet ${id} to exist in the VPC`);
+    const subnetProps = subnet.Properties ?? {};
+    assert.notEqual(
+      subnetProps["MapPublicIpOnLaunch"],
+      true,
+      `subnet ${id} must not be public-addressable`,
+    );
+
+    const routeTableId = routeTableBySubnet.get(id);
+    assert.ok(routeTableId, `subnet ${id} has no route table association`);
+    const table = routeTables[routeTableId] as ResourceShape | undefined;
+    const routes = (table?.Properties?.["Routes"] ?? []) as Record<string, unknown>[];
+    for (const route of routes) {
+      // The implicit VPC-local route carries GatewayId "local" — that is fine.
+      // Anything else (an IGW or NAT gateway reference) leaks to the internet.
+      const gatewayId = route["GatewayId"];
+      assert.ok(
+        gatewayId === undefined || gatewayId === "local",
+        `subnet ${id} has an internet-facing route: ${JSON.stringify(route)}`,
+      );
+      assert.ok(
+        !("NatGatewayId" in route),
+        `subnet ${id} has an internet-facing route: ${JSON.stringify(route)}`,
+      );
+    }
+  }
+}
+
+function subnetLogicalIdsReferencedBy(refs: unknown[]): string[] {
+  const ids: string[] = [];
+  for (const ref of refs) {
+    const id = referencedLogicalId(ref);
+    assert.ok(id, `expected a subnet reference, got ${JSON.stringify(ref)}`);
+    ids.push(id);
+  }
+  return ids;
+}
+
+test("creates a Postgres 16 db.t4g.small instance with 20GB gp3 and 7-day snapshots", () => {
+  const template = synthStack();
+
+  const instances = resourceProperties(template, "AWS::RDS::DBInstance");
+  assert.equal(instances.length, 1, "exactly one RDS instance expected");
+  const db = instances[0]!;
+
+  assert.equal(db["Engine"], "postgres");
+  assert.match(String(db["EngineVersion"]), /^16/, "Postgres 16 major version expected");
+  assert.equal(db["DBInstanceClass"], "db.t4g.small");
+  assert.equal(String(db["AllocatedStorage"]), "20");
+  assert.equal(db["StorageType"], "gp3");
+  assert.equal(String(db["BackupRetentionPeriod"]), "7", "automated snapshots retained 7 days");
+  assert.equal(db["DBName"], DISPATCH_DATABASE_NAME);
+  assert.equal(db["StorageEncrypted"], true, "at-rest encryption expected");
+  assert.equal(db["DeletionProtection"], true, "prod state machine rows must be protected");
+});
+
+test("RDS is single-AZ: one instance, no standby, no read replicas", () => {
+  const template = synthStack();
+
+  const instances = resourceProperties(template, "AWS::RDS::DBInstance");
+  assert.equal(instances.length, 1, "no second (standby/replica) DB instance expected");
+  assert.notEqual(
+    String(instances[0]!["MultiAZ"]),
+    "true",
+    "single-AZ is the recorded architecture decision for the dispatch data plane",
+  );
+});
+
+test("RDS is not publicly addressable and sits in the private isolated subnets", () => {
+  const template = synthStack();
+
+  const db = resourceProperties(template, "AWS::RDS::DBInstance")[0]!;
+  assert.notEqual(db["PubliclyAccessible"], true, "nothing public is allowed");
+
+  const subnetGroups = resourceProperties(template, "AWS::RDS::DBSubnetGroup");
+  assert.equal(subnetGroups.length, 1, "one RDS subnet group expected");
+  const subnetRefs = (subnetGroups[0]!["SubnetIds"] ?? []) as unknown[];
+  assert.ok(subnetRefs.length >= 2, "RDS subnet group must span at least two AZs");
+
+  assertSubnetsAreIsolated(template, subnetLogicalIdsReferencedBy(subnetRefs));
+});
+
+test("creates a single-node Redis 7.x cache.t4g.small cluster", () => {
+  const template = synthStack();
+
+  const clusters = resourceProperties(template, "AWS::ElastiCache::CacheCluster");
+  assert.equal(clusters.length, 1, "exactly one cache cluster expected");
+  const redis = clusters[0]!;
+
+  assert.equal(redis["Engine"], "redis");
+  assert.match(String(redis["EngineVersion"]), /^7/, "Redis 7.x engine expected");
+  assert.equal(redis["CacheNodeType"], "cache.t4g.small");
+  assert.equal(
+    String(redis["NumCacheNodes"]),
+    "1",
+    "single node — no replication (RECORDED DECISION, epic #30: the queue is derived replayable state)",
+  );
+  assert.equal(redis["AutoMinorVersionUpgrade"], true);
+});
+
+test("Redis cluster sits in the private isolated subnets", () => {
+  const template = synthStack();
+
+  const subnetGroups = resourceProperties(template, "AWS::ElastiCache::SubnetGroup");
+  assert.equal(subnetGroups.length, 1, "one cache subnet group expected");
+  const subnetRefs = (subnetGroups[0]!["SubnetIds"] ?? []) as unknown[];
+  assert.ok(subnetRefs.length >= 2, "cache subnet group must span at least two AZs");
+
+  assertSubnetsAreIsolated(template, subnetLogicalIdsReferencedBy(subnetRefs));
+});
+
+test("database and cache security groups accept ingress only from tasks, dispatcher, and bastion", () => {
+  const template = synthStack();
+
+  const taskSg = findSecurityGroup(template, TASK_SECURITY_GROUP_DESCRIPTION);
+  const dispatcherSg = findSecurityGroup(template, DISPATCHER_SECURITY_GROUP_DESCRIPTION);
+  const bastionSg = findSecurityGroup(template, BASTION_SECURITY_GROUP_DESCRIPTION);
+  const dbSg = findSecurityGroup(template, DATABASE_SECURITY_GROUP_DESCRIPTION);
+  const cacheSg = findSecurityGroup(template, CACHE_SECURITY_GROUP_DESCRIPTION);
+
+  const dbIngress = ingressRulesFor(template, dbSg.logicalId);
+  assert.equal(dbIngress.length, 3, "Postgres ingress: tasks, dispatcher, bastion — nothing else");
+  assert.deepEqual(
+    dbIngress.map((rule) => referencedLogicalId(rule["SourceSecurityGroupId"])).sort(),
+    [bastionSg.logicalId, dispatcherSg.logicalId, taskSg.logicalId].sort(),
+    "Postgres ingress sources must be exactly the task, dispatcher, and bastion SGs",
+  );
+  for (const rule of dbIngress) {
+    assert.equal(String(rule["FromPort"]), "5432", "Postgres ingress must be port 5432 only");
+    assert.equal(String(rule["ToPort"]), "5432", "Postgres ingress must be port 5432 only");
+  }
+
+  const cacheIngress = ingressRulesFor(template, cacheSg.logicalId);
+  assert.equal(cacheIngress.length, 2, "Redis ingress: tasks and dispatcher — nothing else");
+  assert.deepEqual(
+    cacheIngress.map((rule) => referencedLogicalId(rule["SourceSecurityGroupId"])).sort(),
+    [dispatcherSg.logicalId, taskSg.logicalId].sort(),
+    "Redis ingress sources must be exactly the task and dispatcher SGs",
+  );
+  for (const rule of cacheIngress) {
+    assert.equal(String(rule["FromPort"]), "6379", "Redis ingress must be port 6379 only");
+    assert.equal(String(rule["ToPort"]), "6379", "Redis ingress must be port 6379 only");
+  }
+
+  // The DB and cache SGs are wired to the resources they guard.
+  const db = resourceProperties(template, "AWS::RDS::DBInstance")[0]!;
+  const dbVpcSgs = (db["VPCSecurityGroups"] ?? []) as unknown[];
+  assert.equal(dbVpcSgs.length, 1, "the RDS instance must use exactly one security group");
+  assert.equal(
+    referencedLogicalId(dbVpcSgs[0]),
+    dbSg.logicalId,
+    "the RDS instance must be guarded by the database security group",
+  );
+
+  const redis = resourceProperties(template, "AWS::ElastiCache::CacheCluster")[0]!;
+  const redisSgIds = (redis["VpcSecurityGroupIds"] ?? []) as unknown[];
+  assert.equal(redisSgIds.length, 1, "the cache cluster must use exactly one security group");
+  assert.equal(
+    referencedLogicalId(redisSgIds[0]),
+    cacheSg.logicalId,
+    "the cache cluster must be guarded by the cache security group",
+  );
+});
+
+test("database and cache security groups allow no outbound traffic", () => {
+  const template = synthStack();
+
+  for (const [name, description] of [
+    ["database", DATABASE_SECURITY_GROUP_DESCRIPTION],
+    ["cache", CACHE_SECURITY_GROUP_DESCRIPTION],
+  ] as const) {
+    const sg = findSecurityGroup(template, description);
+    const egress = (sg.props["SecurityGroupEgress"] ?? []) as unknown[];
+    assert.equal(egress.length, 0, `${name} security group must allow no outbound traffic`);
+  }
+});
+
+test("no security group allows ingress from the internet", () => {
+  const template = synthStack();
+
+  const ingressRules: Record<string, unknown>[] = [];
+  for (const sg of resourceProperties(template, "AWS::EC2::SecurityGroup")) {
+    ingressRules.push(...((sg["SecurityGroupIngress"] ?? []) as Record<string, unknown>[]));
+  }
+  for (const resource of Object.values(
+    template.findResources("AWS::EC2::SecurityGroupIngress"),
+  )) {
+    ingressRules.push((resource as ResourceShape).Properties ?? {});
+  }
+
+  // 3 (Postgres) + 2 (Redis) + 1 (VPC endpoints, VPC-CIDR-scoped HTTPS).
+  assert.equal(ingressRules.length, 6, "unexpected extra ingress rules appeared");
+  for (const rule of ingressRules) {
+    assert.notEqual(
+      rule["CidrIp"],
+      "0.0.0.0/0",
+      `no security group may accept ingress from the internet: ${JSON.stringify(rule)}`,
+    );
+  }
+});
+
+test("publishes data-plane connection metadata as SSM parameters", () => {
+  const template = synthStack();
+
+  const byName = new Map<string, Record<string, unknown>>();
+  for (const resource of Object.values(template.findResources("AWS::SSM::Parameter"))) {
+    const props = (resource as ResourceShape).Properties ?? {};
+    byName.set(String(props["Name"]), props);
+  }
+
+  const parameterNames = [
+    DISPATCH_DB_HOST_PARAMETER,
+    DISPATCH_DB_PORT_PARAMETER,
+    DISPATCH_DB_NAME_PARAMETER,
+    DISPATCH_CACHE_HOST_PARAMETER,
+    DISPATCH_CACHE_PORT_PARAMETER,
+  ];
+  for (const name of parameterNames) {
+    const props = byName.get(name);
+    assert.ok(props, `missing SSM parameter ${name}`);
+    assert.equal(props!["Type"], "String");
+    assert.ok(String(props!["Value"] ?? "").length > 0, `SSM parameter ${name} must carry a value`);
+  }
+
+  // The only static value is the database name; hosts/ports are deploy-time
+  // tokens resolved by CloudFormation.
+  assert.equal(byName.get(DISPATCH_DB_NAME_PARAMETER)!["Value"], DISPATCH_DATABASE_NAME);
+});
+
+test("secrets ride Secrets Manager, never the environment", () => {
+  const template = synthStack();
+
+  const secrets = resourceProperties(template, "AWS::SecretsManager::Secret");
+  assert.equal(secrets.length, 2, "expected the Postgres master secret and the redis-url secret");
+
+  const redisUrlSecretName = `${DISPATCH_SECRETS_PREFIX}${REDIS_URL_SECRET_ID}`;
+  const redisSecret = secrets.find((secret) => secret["Name"] === redisUrlSecretName);
+  assert.ok(redisSecret, `missing Secrets Manager secret ${redisUrlSecretName}`);
+  // The BullMQ connection string is populated by the human-gated deploy — it
+  // must not be generated at synth time (it would be a fake URL, not the
+  // real cluster endpoint), and it must never land in SSM or env config.
+  assert.equal(
+    redisSecret!["GenerateSecretString"],
+    undefined,
+    "the redis-url secret value must come from the human-gated deploy, not a generated placeholder",
+  );
+
+  const dbSecret = secrets.find((secret) => secret["GenerateSecretString"] !== undefined);
+  assert.ok(
+    dbSecret,
+    "expected the CDK auto-generated Postgres master credentials secret in Secrets Manager",
+  );
 });

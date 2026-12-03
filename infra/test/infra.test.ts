@@ -293,11 +293,13 @@ test("creates /dispatch/worker and /dispatch/dispatcher log groups with 30-day r
     ),
   );
 
+  // Three known log groups since #35 added the dead-man alarm Lambda's own
+  // (ONE_MONTH == 31 days — CDK's ONE_MONTH is a calendar month).
   for (const name of ["/dispatch/worker", "/dispatch/dispatcher"]) {
     assert.ok(byName.has(name), `missing log group ${name}`);
     assert.equal(String(byName.get(name)), "30", `${name} must use 30-day retention`);
   }
-  assert.equal(byName.size, 2, "no additional log groups expected in the skeleton");
+  assert.equal(byName.size, 3, "exactly the worker, dispatcher, and dead-man log groups — nothing else");
 });
 
 test("publishes the dispatch VPC ID as an SSM parameter", () => {

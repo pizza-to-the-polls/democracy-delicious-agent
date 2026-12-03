@@ -496,7 +496,7 @@ export class InfraStack extends Stack {
             new PolicyStatement({
               sid: "ReadSlackWebhookSecret",
               actions: ["secretsmanager:GetSecretValue"],
-              resources: [slackWebhookSecret.attrArn],
+              resources: [slackWebhookSecret.getAtt("Arn").toString()],
             }),
             new PolicyStatement({
               sid: "WriteOwnLogs",
@@ -520,7 +520,7 @@ export class InfraStack extends Stack {
       timeout: Duration.seconds(10),
       memorySize: 128,
       environment: {
-        SLACK_WEBHOOK_SECRET_ARN: slackWebhookSecret.attrArn,
+        SLACK_WEBHOOK_SECRET_ARN: slackWebhookSecret.getAtt("Arn").toString(),
       },
     });
     this.deadManTopic.addSubscription(new LambdaSubscription(this.deadManSlackFunction));

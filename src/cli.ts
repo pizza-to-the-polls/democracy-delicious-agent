@@ -9,6 +9,7 @@ import { runDoctor } from "./commands/doctor.js";
 import { runClean } from "./commands/clean.js";
 import { runStatus } from "./commands/status.js";
 import { runDaemon } from "./commands/daemon.js";
+import { runDispatch } from "./dispatcher/dispatcher.js";
 import { postBootstrapInstructions } from "./commands/post-instructions.js";
 import { runWork, runFromJob } from "./commands/work.js";
 import { runToken } from "./commands/token.js";
@@ -47,6 +48,27 @@ daemonOptions(
     pollSeconds: options.poll,
   });
 });
+
+program
+  .command("dispatch")
+  .description(
+    "cloud dispatch loop: poll agent:ready issues → enqueue the `dispatch` queue → launch per-run workers (min(cap, backlog))",
+  )
+  .option("--once", "run one poll/consume cycle then exit", false)
+  .option("--dry-run", "discover only; no enqueue, no worker launches", false)
+  .option(
+    "--poll <seconds>",
+    "seconds between poll cycles (overrides dispatch.pollIntervalSeconds)",
+    (v) => Number.parseInt(v, 10),
+  )
+  .action(async (options: { once: boolean; dryRun: boolean; poll?: number }) => {
+    const config = await loadConfig(program.opts<{ config?: string }>().config);
+    process.exitCode = await runDispatch(config, {
+      once: options.once,
+      dryRun: options.dryRun,
+      pollSeconds: options.poll,
+    });
+  });
 
 program
   .command("respond")

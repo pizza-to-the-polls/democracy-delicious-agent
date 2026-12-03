@@ -10,6 +10,7 @@
   "scripts": {
     "build": "tsc",
     "agent": "tsx src/cli.ts",
+    "dispatch": "tsx src/cli.ts dispatch",
     "doctor": "tsx src/cli.ts doctor",
     "post-instructions": "tsx src/cli.ts post-instructions",
     "test": "node --import tsx --test --experimental-test-isolation=none \"src/**/*.test.ts\""
@@ -26,8 +27,11 @@
     "@earendil-works/pi-agent-core": "^0.83.0",
     "@earendil-works/pi-ai": "^0.83.0",
     "@earendil-works/pi-coding-agent": "^0.83.0",
+    "@aws-sdk/client-ecs": "^3.700.0",
+    "bullmq": "^5.34.0",
     "commander": "^12.1.0",
     "dotenv": "^16.4.5",
+    "ioredis": "^5.4.1",
     "js-yaml": "^4.1.0",
     "zod": "^3.23.8"
   },

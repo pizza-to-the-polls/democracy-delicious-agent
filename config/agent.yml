@@ -141,3 +141,17 @@ limits:
   maxModelTurns: 30
   maxTestRuns: 4
   maxRepairCycles: 3
+
+# Cloud dispatch (issue #34): `npm run dispatch` — poll agent:ready issues,
+# enqueue onto the `dispatch` queue, launch per-run workers at
+# min(concurrencyCap, backlog). Shown with defaults; memory queue keeps the
+# dispatcher runnable without services. For the cloud data plane (#49/#52):
+# queueBackend: redis, and add dispatch.ecs for Fargate RunTask workers.
+dispatch:
+  queueBackend: memory
+  redisUrl: redis://localhost:6379
+  queueName: dispatch
+  concurrencyCap: 2
+  pollIntervalSeconds: 60
+  bullBoardEnabled: false
+  bullBoardPort: 4190

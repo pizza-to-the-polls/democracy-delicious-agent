@@ -124,6 +124,8 @@ npm run agent -- clean --dry-run       # preview only
 # Single-shot commands for debugging / manual use
 npm run agent -- run                   # discover + work next issue
 npm run agent -- run --dry-run         # discover only, no work
+npm run agent -- dispatch --once       # one dispatch cycle (poll → enqueue → consume)
+npm run agent -- dispatch --dry-run    # discover only, no enqueue/launch
 npm run agent -- review                # review + merge open agent PRs
 npm run agent -- review --dry-run      # review only, no merge
 npm run agent -- review --pr 78 \
@@ -159,6 +161,18 @@ npm run agent                    # daemon mode (no subcommand needed)
 npm run agent -- daemon --once   # one iteration then exit
 npm run agent -- daemon --poll 30  # faster idle polling
 ```
+
+### `dispatch` — cloud dispatcher (long-lived process)
+
+The cloud-dispatch half of the loop (issue #34): instead of the daemon's in-process discovery + spawn, a long-lived dispatcher polls `agent:ready` issues with the same shared discovery query as `run`, records each one in the `dispatches` state store (a discovered/pending/running row blocks re-enqueue; transitions go through a strict state machine), enqueues it on the `dispatch` queue, and launches per-run workers at `min(concurrencyCap, backlog)` — the dispatcher *is* the autoscaler.
+
+```bash
+npm run dispatch                # long-lived: poll → enqueue → consume every pollIntervalSeconds
+npm run dispatch -- --once      # one cycle then exit
+npm run dispatch -- --dry-run   # discover only
+```
+
+Backends: `dispatch.queueBackend: memory` (default — in-process queue, no services needed) or `redis` (BullMQ on Redis, the #49 data plane; bullmq/ioredis are loaded lazily and fail with an actionable message if missing). Workers: a local subprocess running the `work` pipeline by default, or Fargate `RunTask` per run when `dispatch.ecs` is configured (#48 placeholder for per-job-class task definitions + roles). Set `dispatch.bullBoardEnabled: true` to expose a JSON read model at `http://127.0.0.1:4190/admin/queues` (Bull Board UI mounting rides a later phase). Configuring `dispatch.postgresUrl` fails closed until the #49 Postgres store ships.
 
 ### `run` — single-shot auto-discover and work
 
@@ -232,6 +246,7 @@ Implemented:
 - `agent:needs-human` escalation strictly honored (never auto-fixed)
 - bounded repair cycles enforced via `limits.maxRepairCycles`
 - read-only state inspection (`status`) and workspace cleanup (`clean`)
+- cloud dispatcher (`dispatch`): shared `agent:ready` discovery → `dispatches` state store with a strict transition state machine → queue enqueue (in-process or BullMQ/Redis) → per-run workers at min(cap, backlog), with property-based tests on the state machine and autoscaler
 - linked issue label management
 - test suite (59 tests, 0 failures)
 - bootstrap issue template

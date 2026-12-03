@@ -29,6 +29,41 @@ export const repositoryConfigSchema = z.object({
   }),
 });
 
+const dispatchConfigSchema = z.object({
+  // Queue backend: in-process by default (single-process local dispatch,
+  // tests); `redis` selects the BullMQ adapter (optional bullmq/ioredis
+  // drivers, loaded lazily — see src/dispatcher/queue.ts).
+  queueBackend: z.enum(["memory", "redis"]).default("memory"),
+  redisUrl: z.string().min(1).default("redis://localhost:6379"),
+  queueName: z.string().min(1).default("dispatch"),
+  // Autoscaler cap: workers per tick = min(concurrencyCap, backlog).
+  // Default 2 per issue #34 (mirrors limits.globalConcurrency's role).
+  concurrencyCap: z.number().int().positive().default(2),
+  pollIntervalSeconds: z.number().int().positive().default(60),
+  // Local /admin/queues read model (Bull Board mounting rides a later phase).
+  bullBoardEnabled: z.boolean().default(false),
+  bullBoardPort: z.number().int().positive().default(4190),
+  // Fail-closed placeholder: the Postgres dispatches store ships with #49.
+  postgresUrl: z.string().min(1).optional(),
+  // Per-run ECS worker launch (#48 placeholder: one task definition today,
+  // per-job-class task defs + roles later). Omit to spawn local workers.
+  ecs: z
+    .object({
+      cluster: z.string().min(1),
+      taskDefinition: z.string().min(1),
+      containerName: z.string().min(1).optional(),
+      launchType: z.enum(["FARGATE", "EC2"]).default("FARGATE"),
+      subnets: z.array(z.string().min(1)).min(1),
+      securityGroups: z.array(z.string().min(1)).default([]),
+      awsRegion: z.string().min(1).default("us-west-2"),
+    })
+    .optional(),
+});
+
+/** Fully-resolved dispatch defaults (tests / DI call sites build on this). */
+export const dispatchDefaults: z.infer<typeof dispatchConfigSchema> =
+  dispatchConfigSchema.parse({});
+
 const configSchema = z.object({
   github: z.object({
     organization: z.string().min(1),
@@ -68,6 +103,9 @@ const configSchema = z.object({
     maxTestRuns: z.number().int().positive(),
     maxRepairCycles: z.number().int().nonnegative(),
   }),
+  // Cloud dispatch (issue #34). Optional with defaults — existing configs
+  // need no changes; see src/dispatcher/.
+  dispatch: dispatchConfigSchema.optional(),
 }).superRefine((config, context) => {
   if (config.budget.dailyUsd > config.budget.autonomousStopUsd) {
     context.addIssue({

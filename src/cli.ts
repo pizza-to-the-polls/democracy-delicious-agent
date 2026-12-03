@@ -10,7 +10,7 @@ import { runClean } from "./commands/clean.js";
 import { runStatus } from "./commands/status.js";
 import { runDaemon } from "./commands/daemon.js";
 import { postBootstrapInstructions } from "./commands/post-instructions.js";
-import { runWork } from "./commands/work.js";
+import { runWork, runFromJob } from "./commands/work.js";
 import { runToken } from "./commands/token.js";
 
 const program = new Command();
@@ -132,8 +132,11 @@ program
   .description(
     "plan or implement one approved GitHub issue in an isolated worktree",
   )
-  .requiredOption("--repo <owner/name>", "approved GitHub repository")
-  .requiredOption("--issue <number>", "GitHub issue number", (value) =>
+  // Not commander requiredOptions: --from-job supplies repo/issue via the
+  // validated job payload instead. The action validates manually with the
+  // same failure outcome (message + exit 1) for interactive invocations.
+  .option("--repo <owner/name>", "approved GitHub repository")
+  .option("--issue <number>", "GitHub issue number", (value) =>
     Number.parseInt(value, 10),
   )
   .option(
@@ -151,18 +154,40 @@ program
     "run deterministic checks and independent review on the existing worktree",
     false,
   )
+  .option(
+    "--from-job <source>",
+    "cloud dispatch: run a DispatchJob from a JSON file path or '-' (stdin); always emits a DispatchResult JSON document on stdout",
+  )
   .action(
     async (options: {
-      repo: string;
-      issue: number;
+      repo?: string;
+      issue?: number;
       dryRun: boolean;
       resume: boolean;
       reviewOnly: boolean;
       integrationBranch?: string;
+      fromJob?: string;
     }) => {
       const config = await loadConfig(
         program.opts<{ config?: string }>().config,
       );
+      if (options.fromJob !== undefined) {
+        // Cloud-dispatch mode: the job payload is authoritative for
+        // repo/issue/branch; --repo/--issue are ignored when present.
+        if (options.repo !== undefined || options.issue !== undefined) {
+          console.error("--from-job ignores --repo/--issue; the job payload is authoritative");
+        }
+        process.exitCode = await runFromJob(config, {
+          source: options.fromJob,
+          dryRun: options.dryRun,
+        });
+        return;
+      }
+      if (options.repo === undefined || options.issue === undefined) {
+        console.error("error: required option '--repo <owner/name>' and '--issue <number>' not specified (or supply --from-job)");
+        process.exitCode = 1;
+        return;
+      }
       process.exitCode = await runWork(config, {
         repository: options.repo,
         issueNumber: options.issue,

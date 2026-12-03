@@ -29,6 +29,39 @@ export const repositoryConfigSchema = z.object({
   }),
 });
 
+/**
+ * Election freeze-window policy (issue #35): declared UTC windows during which
+ * the dispatcher halts all dispatching (no polling, no enqueue, no worker
+ * launches). The windows are ISO-8601 datetimes in UTC; `start` must precede
+ * `end`. See docs/freeze-window-policy.md for the operating procedure.
+ */
+export const freezeWindowSchema = z
+  .object({
+    // Master switch: flip to false (or delete the section) to resume
+    // dispatching without deleting the declared windows.
+    enabled: z.boolean().default(false),
+    windows: z
+      .array(
+        z.object({
+          label: z.string().min(1).optional(),
+          start: z.string().datetime(),
+          end: z.string().datetime(),
+        }),
+      )
+      .default([]),
+  })
+  .superRefine((value, context) => {
+    for (const [index, window] of value.windows.entries()) {
+      if (new Date(window.start).getTime() >= new Date(window.end).getTime()) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["windows", index],
+          message: `window.start (${window.start}) must be before window.end (${window.end})`,
+        });
+      }
+    }
+  });
+
 const dispatchConfigSchema = z.object({
   // Queue backend: in-process by default (single-process local dispatch,
   // tests); `redis` selects the BullMQ adapter (optional bullmq/ioredis
@@ -45,6 +78,9 @@ const dispatchConfigSchema = z.object({
   bullBoardPort: z.number().int().positive().default(4190),
   // Fail-closed placeholder: the Postgres dispatches store ships with #49.
   postgresUrl: z.string().min(1).optional(),
+  // Election freeze-window policy stub (issue #35): declared windows during
+  // which the dispatcher skips every cycle. Defaults to disabled.
+  freezeWindow: freezeWindowSchema.default({ enabled: false, windows: [] }),
   // Per-run ECS worker launch (#48 placeholder: one task definition today,
   // per-job-class task defs + roles later). Omit to spawn local workers.
   ecs: z

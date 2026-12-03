@@ -14,7 +14,17 @@ import {
   DISPATCH_SECRETS_PREFIX,
   DISPATCHER_SECURITY_GROUP_DESCRIPTION,
   DATABASE_SECURITY_GROUP_DESCRIPTION,
+  DEAD_MAN_ALARM_NAME,
+  DEAD_MAN_ALARM_PERIOD_MINUTES,
+  DEAD_MAN_HEARTBEAT_METRIC_NAME,
+  DEAD_MAN_HEARTBEAT_NAMESPACE,
+  DEAD_MAN_SNS_TOPIC_NAME,
+  DEAD_MAN_SLACK_FUNCTION_NAME,
+  GITHUB_ACTIONS_DEPLOY_ROLE_NAME,
+  GITHUB_OIDC_ISSUER,
+  INFRA_STACK_NAME,
   REDIS_URL_SECRET_ID,
+  SLACK_WEBHOOK_URL_SECRET_ID,
   TASK_SECURITY_GROUP_DESCRIPTION,
   InfraStack,
   DISPATCH_REGION,
@@ -58,6 +68,28 @@ function policyStatements(template: Template): Record<string, unknown>[] {
     }
   }
   return statements;
+}
+
+/** Inline-policy statements of the one role whose RoleName matches. */
+function roleStatements(template: Template, roleName: string): Record<string, unknown>[] {
+  const roles = template.findResources("AWS::IAM::Role");
+  for (const role of Object.values(roles)) {
+    const props = role as {
+      Properties?: {
+        RoleName?: string;
+        Policies?: Array<{ PolicyDocument?: { Statement?: unknown } }>;
+      };
+    };
+    if (props.Properties?.RoleName !== roleName) continue;
+    const statements: Record<string, unknown>[] = [];
+    for (const policy of props.Properties.Policies ?? []) {
+      const doc = policy?.PolicyDocument?.Statement;
+      if (Array.isArray(doc)) statements.push(...(doc as Record<string, unknown>[]));
+      else if (doc !== undefined) statements.push(doc as Record<string, unknown>);
+    }
+    return statements;
+  }
+  return [];
 }
 
 test("creates the cloud-dispatch Fargate ECS cluster", () => {
@@ -184,7 +216,9 @@ test("IAM policies contain no wildcard actions, and wildcard resources only for 
 test("task role reads only dispatch-prefixed secrets", () => {
   const template = synthStack();
 
-  const statements = policyStatements(template).filter((statement) =>
+  // Scoped to the task role: the dead-man Slack pager has its own (narrower)
+  // GetSecretValue statement, asserted in the dead-man tests below.
+  const statements = roleStatements(template, "cloud-dispatch-task-role").filter((statement) =>
     asArray(statement["Action"]).includes("secretsmanager:GetSecretValue"),
   );
   assert.equal(statements.length, 1, "exactly one secrets-read statement expected");
@@ -221,7 +255,9 @@ test("task role ECR pull is scoped to the cloud-dispatch repository", () => {
 test("task role log write is scoped to the two dispatch log groups", () => {
   const template = synthStack();
 
-  const statements = policyStatements(template).filter((statement) =>
+  // Scoped to the task role: the dead-man Slack pager writes its own log
+  // group (asserted in the dead-man tests below).
+  const statements = roleStatements(template, "cloud-dispatch-task-role").filter((statement) =>
     asArray(statement["Action"]).includes("logs:PutLogEvents"),
   );
   assert.equal(statements.length, 1, "exactly one log-write statement expected");
@@ -257,11 +293,13 @@ test("creates /dispatch/worker and /dispatch/dispatcher log groups with 30-day r
     ),
   );
 
+  // Three known log groups since #35 added the dead-man alarm Lambda's own
+  // (ONE_MONTH == 31 days — CDK's ONE_MONTH is a calendar month).
   for (const name of ["/dispatch/worker", "/dispatch/dispatcher"]) {
     assert.ok(byName.has(name), `missing log group ${name}`);
     assert.equal(String(byName.get(name)), "30", `${name} must use 30-day retention`);
   }
-  assert.equal(byName.size, 2, "no additional log groups expected in the skeleton");
+  assert.equal(byName.size, 3, "exactly the worker, dispatcher, and dead-man log groups — nothing else");
 });
 
 test("publishes the dispatch VPC ID as an SSM parameter", () => {
@@ -603,7 +641,11 @@ test("secrets ride Secrets Manager, never the environment", () => {
   const template = synthStack();
 
   const secrets = resourceProperties(template, "AWS::SecretsManager::Secret");
-  assert.equal(secrets.length, 2, "expected the Postgres master secret and the redis-url secret");
+  assert.equal(
+    secrets.length,
+    3,
+    "expected the Postgres master secret, the redis-url secret, and the dead-man slack-webhook-url secret",
+  );
 
   const redisUrlSecretName = `${DISPATCH_SECRETS_PREFIX}${REDIS_URL_SECRET_ID}`;
   const redisSecret = secrets.find((secret) => secret["Name"] === redisUrlSecretName);
@@ -622,4 +664,217 @@ test("secrets ride Secrets Manager, never the environment", () => {
     dbSecret,
     "expected the CDK auto-generated Postgres master credentials secret in Secrets Manager",
   );
+});
+
+// ---------------------------------------------------------------------------
+// Dead-man alarm (#35): dispatcher heartbeat → CloudWatch alarm → SNS →
+// Slack-pager Lambda → #agent-inbox. The Slack webhook URL itself lives in
+// Secrets Manager, populated by the human-gated deploy.
+// ---------------------------------------------------------------------------
+
+test("dead-man alarm: five minutes of heartbeat silence breaches and pages via SNS", () => {
+  const template = synthStack();
+
+  const alarms = resourceProperties(template, "AWS::CloudWatch::Alarm");
+  assert.equal(alarms.length, 1, "exactly one CloudWatch alarm expected");
+  const alarm = alarms[0]!;
+  assert.equal(alarm["AlarmName"], DEAD_MAN_ALARM_NAME);
+  assert.equal(alarm["Namespace"], DEAD_MAN_HEARTBEAT_NAMESPACE);
+  assert.equal(alarm["MetricName"], DEAD_MAN_HEARTBEAT_METRIC_NAME);
+  assert.equal(alarm["Statistic"], "SampleCount");
+  assert.equal(
+    String(alarm["Period"]),
+    String(DEAD_MAN_ALARM_PERIOD_MINUTES * 60),
+    "the alarm must evaluate a five-minute heartbeat window",
+  );
+  assert.equal(String(alarm["Threshold"]), "1");
+  assert.equal(alarm["ComparisonOperator"], "LessThanThreshold");
+  assert.equal(String(alarm["EvaluationPeriods"]), "1");
+  // Missing data IS the failure: a dead dispatcher emits nothing at all, so
+  // missing datapoints must count as a breach, not as "all is well".
+  assert.equal(alarm["TreatMissingData"], "breaching");
+
+  // The alarm action must target the dead-man SNS topic.
+  const topics = template.findResources("AWS::SNS::Topic");
+  const topicIds = Object.keys(topics);
+  assert.equal(topicIds.length, 1, "exactly one SNS topic expected");
+  const topic = topics[topicIds[0]!] as { Properties?: { TopicName?: string } };
+  assert.equal(topic.Properties?.TopicName, DEAD_MAN_SNS_TOPIC_NAME);
+  const alarmActions = (alarm["AlarmActions"] as unknown[]) ?? [];
+  assert.ok(
+    JSON.stringify(alarmActions).includes(topicIds[0]!),
+    "the alarm action must target the dead-man SNS topic",
+  );
+});
+
+test("dead-man SNS topic is a paging path: only CloudWatch alarms may publish", () => {
+  const template = synthStack();
+
+  const policies = resourceProperties(template, "AWS::SNS::TopicPolicy");
+  assert.ok(policies.length >= 1, "expected a topic resource policy");
+  const serializedPolicies = JSON.stringify(policies);
+  assert.ok(serializedPolicies.includes("sns:Publish"), "policy must grant publish");
+  assert.ok(
+    serializedPolicies.includes("cloudwatch.amazonaws.com"),
+    "only the CloudWatch alarms service principal may publish to the paging topic",
+  );
+});
+
+test("dead-man SNS topic delivers to the Slack-pager Lambda", () => {
+  const template = synthStack();
+
+  template.hasResource("AWS::SNS::Subscription", {
+    Properties: Match.objectLike({ Protocol: "lambda" }),
+  });
+
+  // SNS must be allowed to invoke the pager function.
+  template.hasResource("AWS::Lambda::Permission", {
+    Properties: Match.objectLike({ Principal: "sns.amazonaws.com", Action: "lambda:InvokeFunction" }),
+  });
+});
+
+test("dead-man Slack Lambda reads its webhook URL from Secrets Manager at runtime", () => {
+  const template = synthStack();
+
+  const functions = resourceProperties(template, "AWS::Lambda::Function");
+  const pager = functions.find((fn) => fn["FunctionName"] === DEAD_MAN_SLACK_FUNCTION_NAME);
+  assert.ok(pager, "expected the dead-man Slack pager Lambda");
+  assert.match(String(pager!["Runtime"]), /^nodejs20/);
+  assert.equal(pager!["Handler"], "index.handler");
+
+  // The secret ARN rides an env var pointing at the Slack webhook secret —
+  // never a literal webhook URL.
+  const env = (pager!["Environment"] as { Variables?: Record<string, unknown> })?.Variables ?? {};
+  const secretArn = env["SLACK_WEBHOOK_SECRET_ARN"];
+  assert.ok(secretArn, "the pager must receive SLACK_WEBHOOK_SECRET_ARN");
+  const secretLogicalIds = Object.keys(template.findResources("AWS::SecretsManager::Secret"));
+  assert.ok(
+    secretLogicalIds.some((logicalId) => JSON.stringify(secretArn).includes(logicalId)),
+    "SLACK_WEBHOOK_SECRET_ARN must reference the Slack webhook secret resource",
+  );
+
+  // No Slack webhook URL may be baked into the synthesized template.
+  assert.ok(
+    !JSON.stringify(template.toJSON()).includes("hooks.slack.com"),
+    "the Slack webhook URL must never appear in code, env, or stack outputs",
+  );
+
+  // The pager's own role may read exactly that one secret — not the whole
+  // dispatch prefix.
+  const readStatements = roleStatements(template, "cloud-dispatch-dead-man-slack-role").filter(
+    (statement) => asArray(statement["Action"]).includes("secretsmanager:GetSecretValue"),
+  );
+  assert.equal(readStatements.length, 1, "exactly one secrets-read statement expected");
+  const serializedRead = JSON.stringify(readStatements[0]);
+  assert.ok(
+    secretLogicalIds.some((logicalId) => serializedRead.includes(logicalId)),
+    "the pager role's secrets-read must be scoped to the Slack webhook secret",
+  );
+  assert.ok(
+    !serializedRead.includes("ptp/prod/dispatch/*"),
+    "the pager role must not hold the whole dispatch prefix — that scope belongs to the task role",
+  );
+});
+
+test("the Slack webhook secret is an empty, human-gated secret under the dispatch prefix", () => {
+  const template = synthStack();
+
+  const secrets = resourceProperties(template, "AWS::SecretsManager::Secret");
+  const secretName = `${DISPATCH_SECRETS_PREFIX}${SLACK_WEBHOOK_URL_SECRET_ID}`;
+  const secret = secrets.find((candidate) => candidate["Name"] === secretName);
+  assert.ok(secret, `missing Secrets Manager secret ${secretName}`);
+  assert.equal(
+    secret!["GenerateSecretString"],
+    undefined,
+    "the webhook URL must be populated by the human-gated deploy, never generated",
+  );
+  assert.equal(
+    secret!["SecretString"],
+    undefined,
+    "no webhook URL value may be committed to the template",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// GitHub Actions OIDC deploy role (#35): keyless CI — short-lived STS tokens
+// minted from GitHub's OIDC provider, never long-lived AWS keys.
+// ---------------------------------------------------------------------------
+
+test("GitHub Actions deploy role: OIDC trust scoped to this repo's main branch and PRs", () => {
+  const template = synthStack();
+
+  const roles = template.findResources("AWS::IAM::Role");
+  const entry = Object.entries(roles).find(
+    ([, role]) =>
+      (role as { Properties?: { RoleName?: string } }).Properties?.RoleName ===
+      GITHUB_ACTIONS_DEPLOY_ROLE_NAME,
+  );
+  assert.ok(entry, `expected the ${GITHUB_ACTIONS_DEPLOY_ROLE_NAME} role`);
+  const props = (entry![1] as { Properties?: Record<string, unknown> }).Properties ?? {};
+
+  // Keyless: the trust principal is GitHub's OIDC provider, with conditions
+  // pinning the token subject to this repository (main pushes + same-repo
+  // pull requests). Fork tokens carry a different repo prefix and are
+  // refused — untrusted code must never mint a role session.
+  const trust = (props["AssumeRolePolicyDocument"] as { Statement?: Record<string, unknown>[] })
+    ?.Statement ?? [];
+  assert.equal(trust.length, 1, "exactly one trust statement expected");
+  const trustJson = JSON.stringify(trust[0]);
+  assert.ok(trustJson.includes(GITHUB_OIDC_ISSUER), "trust principal must be GitHub's OIDC provider");
+  assert.ok(
+    trustJson.includes("repo:pizza-to-the-polls/democracy-delicious-agent"),
+    "trust must be scoped to this repository",
+  );
+  assert.ok(trustJson.includes("ref:refs/heads/main"), "deploys must come from main only");
+  assert.ok(trustJson.includes("sts.amazonaws.com"), "the OIDC audience must be pinned to STS");
+
+  // Short-lived sessions: an hour, not the 12-hour default.
+  assert.equal(String(props["MaxSessionDuration"]), "3600");
+});
+
+test("GitHub Actions deploy role: read-mostly plus scoped deploy, ECR push, and PassRole", () => {
+  const template = synthStack();
+
+  const statements = roleStatements(template, GITHUB_ACTIONS_DEPLOY_ROLE_NAME);
+  assert.ok(statements.length >= 1, "expected inline policy statements on the deploy role");
+
+  const actions = new Set(statements.flatMap((statement) => asArray(statement["Action"])));
+  for (const required of [
+    // cdk diff (read-only)
+    "cloudformation:DescribeStacks",
+    "cloudformation:GetTemplate",
+    "cloudformation:ListStackResources",
+    // cdk deploy (change sets)
+    "cloudformation:CreateChangeSet",
+    "cloudformation:ExecuteChangeSet",
+    // ECR push of the worker image
+    "ecr:PutImage",
+    // task definitions embed existing roles
+    "iam:PassRole",
+    // CDK bootstrap deploy/file-publish roles
+    "sts:AssumeRole",
+  ]) {
+    assert.ok(actions.has(required), `deploy role must include ${required}`);
+  }
+
+  // ECR push scoped to the one dispatch repository.
+  const repoLogicalId = Object.keys(template.findResources("AWS::ECR::Repository"))[0]!;
+  const ecrPush = statements.filter((statement) => asArray(statement["Action"]).includes("ecr:PutImage"));
+  assert.equal(ecrPush.length, 1, "exactly one ECR-push statement expected");
+  assert.ok(
+    JSON.stringify(ecrPush[0]!["Resource"]).includes(repoLogicalId),
+    "ECR push must be scoped to the cloud-dispatch repository",
+  );
+
+  // CloudFormation mutations scoped to this stack only.
+  const cfStatements = statements.filter((statement) =>
+    asArray(statement["Action"]).some((action) => action.startsWith("cloudformation:")),
+  );
+  assert.ok(cfStatements.length >= 1, "expected CloudFormation statements on the deploy role");
+  for (const statement of cfStatements) {
+    assert.ok(
+      JSON.stringify(statement["Resource"]).includes(INFRA_STACK_NAME),
+      `CloudFormation permissions must target the ${INFRA_STACK_NAME} stack only: ${JSON.stringify(statement)}`,
+    );
+  }
 });

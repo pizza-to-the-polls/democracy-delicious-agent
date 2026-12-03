@@ -1,0 +1,113 @@
+# Cloud-dispatch infrastructure pipeline (issue #35).
+#
+# - PRs (same-repo only): `cdk diff` against AWS using the ptp-agent OIDC
+#   role — read-only, shows the change set on every infrastructure PR.
+# - merge to main: `cdk synth` gate → ECR image push (once the Dockerfile
+#   from #48 lands) → `cdk deploy`.
+#
+# Security posture:
+# - No long-lived AWS keys anywhere. The job assumes the `ptp-agent` OIDC
+#   role (defined in infra/lib/infra-stack.ts) with a short-lived STS token
+#   minted from GitHub's OIDC provider. The role's trust policy pins the
+#   token subject to this repository's main branch and same-repo pull
+#   requests — fork tokens are refused at STS, fail-closed.
+# - `pull_request_target` is used for the diff job only so the OIDC token is
+#   mintable from the target-repo context; the job self-limits to
+#   same-repo branches (fork PRs would fail the role's trust condition
+#   anyway, but refusing them here keeps untrusted synth off AWS entirely).
+# - The deploy job targets the `production` GitHub environment: required
+#   reviewers there are the human gate (ptp-admin).
+# - Migration discipline: expand/contract — no destructive migration in the
+#   same deploy that introduces its replacement. Enforced by PR review
+#   until #49/#50 ship the migration tooling; see docs/migration-strategy.md.
+
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request_target:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write # OIDC federation with AWS — replaces static credentials
+
+concurrency:
+  group: infra-deploy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-west-2
+  # Non-secret account id, configured as a repository variable. Only the
+  # role ARN is assembled from it; no credentials are stored in GitHub.
+  AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+
+jobs:
+  diff:
+    # Read-only change-set preview on infrastructure PRs.
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the PR merge commit
+        uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install infra dependencies
+        working-directory: infra
+        run: npm ci
+      - name: Configure AWS credentials (OIDC, read-mostly ptp-agent role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT_ID }}:role/ptp-agent
+          aws-region: ${{ env.AWS_REGION }}
+      - name: cdk diff
+        working-directory: infra
+        run: npx cdk diff
+
+  deploy-push:
+    # Deploy on merge to main. Human gate = the `production` environment's
+    # required reviewers, not a long-lived key.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install infra dependencies
+        working-directory: infra
+        run: npm ci
+      - name: cdk synth (gate — a synth failure blocks the deploy)
+        working-directory: infra
+        run: npx cdk synth
+      - name: Configure AWS credentials (OIDC, ptp-agent role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT_ID }}:role/ptp-agent
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ECR push: activates automatically when #48 adds the Dockerfile.
+      - name: Build worker image
+        if: hashFiles('Dockerfile') != ''
+        run: docker build -t cloud-dispatch:${{ github.sha }} .
+      - name: Push worker image to ECR
+        if: hashFiles('Dockerfile') != ''
+        run: |
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | docker login --username AWS --password-stdin "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+          REPO="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/cloud-dispatch"
+          docker tag "cloud-dispatch:${{ github.sha }}" "$REPO:${{ github.sha }}"
+          docker push "$REPO:${{ github.sha }}"
+
+      # --require-approval never: CI is non-interactive; the human gate is
+      # the `production` environment's required-reviewer approval above.
+      - name: cdk deploy
+        working-directory: infra
+        run: npx cdk deploy --require-approval never

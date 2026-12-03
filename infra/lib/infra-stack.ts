@@ -16,14 +16,20 @@ import {
 import { Repository, TagMutability } from "aws-cdk-lib/aws-ecr";
 import { Cluster } from "aws-cdk-lib/aws-ecs";
 import { CfnCacheCluster, CfnSubnetGroup } from "aws-cdk-lib/aws-elasticache";
+import { Alarm, ComparisonOperator, Metric, TreatMissingData } from "aws-cdk-lib/aws-cloudwatch";
+import { SnsAction } from "aws-cdk-lib/aws-cloudwatch-actions";
+import { Code, Function as LambdaFunction, Runtime } from "aws-cdk-lib/aws-lambda";
 import {
   DatabaseInstance,
   DatabaseInstanceEngine,
   PostgresEngineVersion,
   StorageType,
 } from "aws-cdk-lib/aws-rds";
+import { Topic } from "aws-cdk-lib/aws-sns";
+import { LambdaSubscription } from "aws-cdk-lib/aws-sns-subscriptions";
 import { CfnSecret } from "aws-cdk-lib/aws-secretsmanager";
 import {
+  FederatedPrincipal,
   ManagedPolicy,
   PolicyDocument,
   PolicyStatement,
@@ -53,6 +59,37 @@ export const DISPATCH_DATABASE_NAME = "dispatch";
 
 /** Secrets Manager secret (under {@link DISPATCH_SECRETS_PREFIX}) holding the BullMQ connection string. */
 export const REDIS_URL_SECRET_ID = "redis-url";
+
+/** Secrets Manager secret (under {@link DISPATCH_SECRETS_PREFIX}) holding the dead-man Slack incoming-webhook URL. */
+export const SLACK_WEBHOOK_URL_SECRET_ID = "slack-webhook-url";
+
+/** CloudWatch namespace/metric the dispatcher heartbeats to (once per poll cycle). */
+export const DEAD_MAN_HEARTBEAT_NAMESPACE = "Dispatch";
+export const DEAD_MAN_HEARTBEAT_METRIC_NAME = "DispatcherHeartbeat";
+
+/** Physical names of the dead-man pipeline resources (asserted + referenced by runbooks). */
+export const DEAD_MAN_SNS_TOPIC_NAME = "dispatch-dead-man";
+export const DEAD_MAN_ALARM_NAME = "cloud-dispatch-dead-man";
+export const DEAD_MAN_SLACK_FUNCTION_NAME = "cloud-dispatch-dead-man-slack";
+export const DEAD_MAN_SLACK_LOG_GROUP_NAME = "/dispatch/dead-man-slack";
+
+/** Minutes of heartbeat silence before the dead-man alarm pages. */
+export const DEAD_MAN_ALARM_PERIOD_MINUTES = 5;
+
+/**
+ * Logical (synth-time) name of the stack — the CloudFormation stack name and
+ * the target of the CI deploy pipeline's scoped CloudFormation permissions.
+ */
+export const INFRA_STACK_NAME = "CloudDispatchInfra";
+
+/** Physical name of the GitHub Actions OIDC deploy role (short-lived STS sessions, never long-lived keys). */
+export const GITHUB_ACTIONS_DEPLOY_ROLE_NAME = "ptp-agent";
+
+/** GitHub OIDC issuer URL. */
+export const GITHUB_OIDC_ISSUER = "token.actions.githubusercontent.com";
+
+/** repo:... subject prefix the OIDC trust policy is scoped to. */
+const GITHUB_OIDC_REPO = "repo:pizza-to-the-polls/democracy-delicious-agent";
 
 /** Non-secret connection metadata is published to SSM so stacks stay independently deployable. */
 export const DISPATCH_DB_HOST_PARAMETER = "/ptp/infra/cloud-dispatch/db-host";
@@ -93,6 +130,10 @@ export interface InfraStackProps extends StackProps {}
  *   internet
  * - SSM parameters exposing the VPC ID and data-plane endpoints for
  *   downstream stacks
+ * - the dead-man alarm (#35): dispatcher-heartbeat CloudWatch alarm → SNS →
+ *   Slack-pager Lambda reading its webhook URL from Secrets Manager
+ * - a GitHub Actions OIDC deploy role (ptp-agent) for the CI pipeline: short-
+ *   lived STS sessions, read-mostly plus scoped deploy/ECR-push permissions
  *
  * Deploy is human-gated (ptp-admin); this stack is synthesized and
  * assertion-tested in CI only.
@@ -113,6 +154,11 @@ export class InfraStack extends Stack {
   readonly cacheSecurityGroup: SecurityGroup;
   readonly database: DatabaseInstance;
   readonly redisCluster: CfnCacheCluster;
+  readonly deadManTopic: Topic;
+  readonly deadManSlackFunction: LambdaFunction;
+  readonly deadManSlackLogGroup: LogGroup;
+  readonly deadManAlarm: Alarm;
+  readonly githubActionsDeployRole: Role;
 
   constructor(scope: Construct, id: string, props: InfraStackProps = {}) {
     super(scope, id, props);
@@ -398,6 +444,220 @@ export class InfraStack extends Stack {
       name: `${DISPATCH_SECRETS_PREFIX}${REDIS_URL_SECRET_ID}`,
       description:
         "BullMQ Redis connection string for the cloud-dispatch queue. Value is set at deploy time by ptp-admin; never committed.",
+    });
+
+    // ---------------------------------------------------------------------
+    // Dead-man alarm (#35): the always-on dispatcher emits a
+    // Dispatch/DispatcherHeartbeat datapoint once per poll cycle. Five minutes
+    // of silence means the fleet's brain is dead — missing data counts as a
+    // breach, because "nothing arrived" IS the failure. The alarm publishes
+    // to an SNS topic whose subscriber Lambda posts to the #agent-inbox
+    // Slack channel. The Slack webhook URL itself lives in Secrets Manager
+    // (populated by the human-gated deploy), never in code, env, or outputs.
+    //
+    // The heartbeat is a CUSTOM metric rather than ECS Service/TaskCount:
+    // it pages on "the dispatcher stopped thinking" regardless of hosting
+    // model (local dev, Fargate, or whatever wave 3 changes).
+    // ---------------------------------------------------------------------
+    this.deadManTopic = new Topic(this, "DeadManTopic", {
+      topicName: DEAD_MAN_SNS_TOPIC_NAME,
+      displayName: "cloud-dispatch dead-man",
+    });
+    // Only the alarm service may publish; nothing else — the topic is a
+    // paging path, not a general-purpose notification bus.
+    this.deadManTopic.addToResourcePolicy(
+      new PolicyStatement({
+        sid: "AllowCloudWatchAlarmsToPublish",
+        actions: ["sns:Publish"],
+        principals: [new ServicePrincipal("cloudwatch.amazonaws.com")],
+        resources: [this.deadManTopic.topicArn],
+      }),
+    );
+
+    this.deadManSlackLogGroup = new LogGroup(this, "DeadManSlackLogGroup", {
+      logGroupName: DEAD_MAN_SLACK_LOG_GROUP_NAME,
+      retention: RetentionDays.ONE_MONTH,
+    });
+    const slackWebhookSecret = new CfnSecret(this, "SlackWebhookUrlSecret", {
+      name: `${DISPATCH_SECRETS_PREFIX}${SLACK_WEBHOOK_URL_SECRET_ID}`,
+      description:
+        "Slack incoming-webhook URL for the dispatch dead-man alarm (#agent-inbox). Value is set at deploy time by ptp-admin; never committed.",
+    });
+    const deadManRole = new Role(this, "DeadManSlackRole", {
+      roleName: "cloud-dispatch-dead-man-slack-role",
+      assumedBy: new ServicePrincipal("lambda.amazonaws.com"),
+      description:
+        "Dead-man alarm pager: reads the Slack webhook URL from Secrets Manager and posts alarm notifications to #agent-inbox.",
+      inlinePolicies: {
+        "dead-man-slack": new PolicyDocument({
+          statements: [
+            // Scoped to exactly the one secret this handler may read — not the
+            // whole dispatch prefix (that scope belongs to the task role).
+            new PolicyStatement({
+              sid: "ReadSlackWebhookSecret",
+              actions: ["secretsmanager:GetSecretValue"],
+              resources: [slackWebhookSecret.getAtt("Arn").toString()],
+            }),
+            new PolicyStatement({
+              sid: "WriteOwnLogs",
+              actions: ["logs:CreateLogStream", "logs:DescribeLogStreams", "logs:PutLogEvents"],
+              resources: [this.deadManSlackLogGroup.logGroupArn],
+            }),
+          ],
+        }),
+      },
+    });
+    this.deadManSlackFunction = new LambdaFunction(this, "DeadManSlackFunction", {
+      functionName: DEAD_MAN_SLACK_FUNCTION_NAME,
+      description:
+        "Posts cloud-dispatch dead-man alarm notifications to the #agent-inbox Slack channel. Zero bundled deps: SDK v3 ships in the nodejs20 runtime.",
+      runtime: Runtime.NODEJS_20_X,
+      handler: "index.handler",
+      // Resolved relative to the infra package root (cdk runs from infra/).
+      code: Code.fromAsset("lambdas/dead-man-slack"),
+      role: deadManRole,
+      logGroup: this.deadManSlackLogGroup,
+      timeout: Duration.seconds(10),
+      memorySize: 128,
+      environment: {
+        SLACK_WEBHOOK_SECRET_ARN: slackWebhookSecret.getAtt("Arn").toString(),
+      },
+    });
+    this.deadManTopic.addSubscription(new LambdaSubscription(this.deadManSlackFunction));
+
+    this.deadManAlarm = new Alarm(this, "DispatcherDeadManAlarm", {
+      alarmName: DEAD_MAN_ALARM_NAME,
+      alarmDescription:
+        "cloud-dispatch dispatcher heartbeat lost: no DispatcherHeartbeat datapoint for five minutes — the unattended fleet is unattended to no one. Pages #agent-inbox via SNS.",
+      metric: new Metric({
+        namespace: DEAD_MAN_HEARTBEAT_NAMESPACE,
+        metricName: DEAD_MAN_HEARTBEAT_METRIC_NAME,
+        statistic: "SampleCount",
+        period: Duration.minutes(DEAD_MAN_ALARM_PERIOD_MINUTES),
+      }),
+      threshold: 1,
+      comparisonOperator: ComparisonOperator.LESS_THAN_THRESHOLD,
+      evaluationPeriods: 1,
+      treatMissingData: TreatMissingData.BREACHING,
+    });
+    this.deadManAlarm.addAlarmAction(new SnsAction(this.deadManTopic));
+
+    // ---------------------------------------------------------------------
+    // GitHub Actions OIDC deploy role (#35): CI assumes this role with a
+    // short-lived STS token minted from GitHub's OIDC provider — no
+    // long-lived AWS keys anywhere in the pipeline. Trust is scoped to this
+    // repository: main-branch pushes (deploys + ECR push) and same-repo pull
+    // requests (read-only cdk diff). Fork tokens are refused: untrusted code
+    // must never mint a role session. Max session duration is one hour.
+    // ---------------------------------------------------------------------
+    const stackArn = this.formatArn({
+      service: "cloudformation",
+      resource: "stack",
+      resourceName: `${INFRA_STACK_NAME}/*`,
+    });
+    this.githubActionsDeployRole = new Role(this, "GitHubActionsDeployRole", {
+      roleName: GITHUB_ACTIONS_DEPLOY_ROLE_NAME,
+      description:
+        "OIDC role for GitHub Actions CI/CD: read-mostly plus the specific deploy permissions (cdk diff/deploy on the infra stack, ECR push). Assumed with short-lived OIDC tokens only.",
+      maxSessionDuration: Duration.hours(1),
+      assumedBy: new FederatedPrincipal(GITHUB_OIDC_ISSUER, {
+        StringEquals: {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": [
+            `${GITHUB_OIDC_REPO}:ref:refs/heads/main`,
+            `${GITHUB_OIDC_REPO}:pull_request`,
+          ],
+        },
+      }),
+      inlinePolicies: {
+        "cdk-diff-and-deploy": new PolicyDocument({
+          statements: [
+            // Read: what cdk diff needs (template + resources of this stack).
+            new PolicyStatement({
+              sid: "CloudFormationReadStack",
+              actions: [
+                "cloudformation:DescribeStacks",
+                "cloudformation:DescribeStackEvents",
+                "cloudformation:GetTemplate",
+                "cloudformation:ListStackResources",
+              ],
+              resources: [stackArn],
+            }),
+            // Deploy: change sets against this stack only — nothing else in
+            // the account is deployable with this role.
+            new PolicyStatement({
+              sid: "CloudFormationDeployStack",
+              actions: [
+                "cloudformation:CreateStack",
+                "cloudformation:UpdateStack",
+                "cloudformation:DeleteStack",
+                "cloudformation:RollbackStack",
+                "cloudformation:CreateChangeSet",
+                "cloudformation:ExecuteChangeSet",
+                "cloudformation:DeleteChangeSet",
+                "cloudformation:DescribeChangeSet",
+              ],
+              resources: [stackArn],
+            }),
+            // CDK asset upload: the bootstrap asset bucket only (fixed
+            // cdk-hnb659fds naming created by `cdk bootstrap`). Account is
+            // not pinned in synth, hence the wildcard.
+            new PolicyStatement({
+              sid: "CdkAssetBucket",
+              actions: ["s3:ListBucket", "s3:GetBucketLocation"],
+              resources: ["arn:aws:s3:::cdk-hnb659fds-*"],
+            }),
+            new PolicyStatement({
+              sid: "CdkAssetObjects",
+              actions: [
+                "s3:PutObject",
+                "s3:GetObject",
+                "s3:DeleteObject",
+                "s3:AbortMultipartUpload",
+              ],
+              resources: ["arn:aws:s3:::cdk-hnb659fds-*/*"],
+            }),
+            // cdk deploy assumes the bootstrap deploy/file-publish roles for
+            // the heavy lifting (IAM/EC2/RDS mutations ride those roles).
+            new PolicyStatement({
+              sid: "AssumeCdkBootstrapRoles",
+              actions: ["sts:AssumeRole"],
+              resources: ["arn:aws:iam::*:role/cdk-hnb659fds-*"],
+            }),
+            // ECR push of the worker image (docker push from CI). Scoped to
+            // the one repository; GetAuthorizationToken cannot be scoped.
+            new PolicyStatement({
+              sid: "EcrPushWorkerImage",
+              actions: [
+                "ecr:BatchCheckLayerAvailability",
+                "ecr:InitiateLayerUpload",
+                "ecr:UploadLayerPart",
+                "ecr:CompleteLayerUpload",
+                "ecr:PutImage",
+              ],
+              resources: [this.repository.repositoryArn],
+            }),
+            // See task-role comment: AWS requires this one on Resource "*".
+            new PolicyStatement({
+              sid: "EcrGetAuthorizationToken",
+              actions: ["ecr:GetAuthorizationToken"],
+              resources: ["*"],
+            }),
+            // CI never creates IAM entities directly, but CloudFormation
+            // task definitions embed existing roles — passing them needs
+            // iam:PassRole scoped to the dispatch roles.
+            new PolicyStatement({
+              sid: "PassDispatchRoles",
+              actions: ["iam:PassRole"],
+              resources: [
+                this.taskExecutionRole.roleArn,
+                this.taskRole.roleArn,
+                this.workerRole.roleArn,
+              ],
+            }),
+          ],
+        }),
+      },
     });
 
     // ---------------------------------------------------------------------

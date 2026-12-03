@@ -64,11 +64,14 @@ export { startQueueBoard, type QueueBoardHandle, type QueueBoardOptions } from "
 export {
   SELF_REPOSITORY,
   buildDispatcher,
+  isInFreezeWindow,
   resolveDispatchConfig,
   runDispatch,
   runDispatchCycle,
   type DispatchDeps,
   type DispatchOptions,
   type DispatcherComponents,
+  type FreezeWindow,
+  type FreezeWindowConfig,
   type ResolvedDispatchConfig,
 } from "./dispatcher.js";

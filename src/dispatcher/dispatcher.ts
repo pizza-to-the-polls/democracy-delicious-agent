@@ -42,6 +42,45 @@ import type { IssueDiscoveryClient } from "./discovery.js";
 /** The agent's own repo is never dispatched to itself (run.ts convention). */
 export const SELF_REPOSITORY = "pizza-to-the-polls/democracy-delicious-agent";
 
+/** One declared election freeze window (ISO-8601 UTC datetimes). */
+export interface FreezeWindow {
+  label?: string;
+  start: string;
+  end: string;
+}
+
+/** Election freeze-window policy configuration (issue #35). */
+export interface FreezeWindowConfig {
+  enabled: boolean;
+  /** Mutable to stay assignable to the Zod-inferred dispatch config shape. */
+  windows: FreezeWindow[];
+}
+
+const FROZEN_DEFAULT: FreezeWindowConfig = { enabled: false, windows: [] };
+
+/**
+ * Returns the freeze reason when an election freeze window encloses the
+ * current time, or null when dispatching may proceed. Fail-open on disabled
+ * config and on declared-but-empty window lists: an enabled flag with no
+ * windows freezes nothing (a config mistake must not silently halt the
+ * fleet); malformed window dates are ignored rather than crashing the
+ * dispatcher — the freeze is a policy lever, never a new failure mode.
+ */
+export function isInFreezeWindow(dispatchConfig: ResolvedDispatchConfig): string | null {
+  const freezeWindow = dispatchConfig.freezeWindow ?? FROZEN_DEFAULT;
+  if (!freezeWindow.enabled) return null;
+  const now = Date.now();
+  for (const window of freezeWindow.windows ?? []) {
+    const start = new Date(window.start).getTime();
+    const end = new Date(window.end).getTime();
+    if (Number.isNaN(start) || Number.isNaN(end)) continue;
+    if (now >= start && now < end) {
+      return `Freeze window active: ${window.label ?? "unnamed"} (${window.start} — ${window.end})`;
+    }
+  }
+  return null;
+}
+
 /** Normalized dispatch configuration (schema defaults applied). */
 export interface ResolvedDispatchConfig {
   queueBackend: "memory" | "redis";
@@ -52,6 +91,7 @@ export interface ResolvedDispatchConfig {
   bullBoardEnabled: boolean;
   bullBoardPort: number;
   postgresUrl?: string;
+  freezeWindow: FreezeWindowConfig;
   ecs?: NonNullable<AgentConfig["dispatch"]>["ecs"];
 }
 
@@ -66,6 +106,7 @@ export function resolveDispatchConfig(config: AgentConfig): ResolvedDispatchConf
     bullBoardEnabled: dispatch.bullBoardEnabled ?? false,
     bullBoardPort: dispatch.bullBoardPort ?? 4190,
     postgresUrl: dispatch.postgresUrl,
+    freezeWindow: dispatch.freezeWindow ?? FROZEN_DEFAULT,
     ecs: dispatch.ecs,
   };
 }
@@ -192,6 +233,16 @@ export async function runDispatchCycle(
   options: DispatchCycleOptions = {},
 ): Promise<number> {
   try {
+    // ---- Election freeze-window policy (issue #35) -----------------------
+    // Halts the whole cycle (including dry runs) while a declared window is
+    // active. The process keeps looping so the dispatcher heartbeat metric
+    // keeps flowing — the dead-man alarm (#35) must not page on a freeze.
+    const freezeReason = isInFreezeWindow(components.dispatchConfig);
+    if (freezeReason !== null) {
+      components.log(`Dispatch: frozen — ${freezeReason}. Skipping cycle; heartbeat stays alive.`);
+      return 0;
+    }
+
     if (options.dryRun) {
       const candidates = await components.poller.poll();
       for (const candidate of candidates) {

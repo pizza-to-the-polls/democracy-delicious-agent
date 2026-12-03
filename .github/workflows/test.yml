@@ -17,3 +17,19 @@ jobs:
       - run: npm ci
       - run: npm run build -- --noEmit
       - run: npm test
+
+      # infra/ is a standalone CDK package (not part of the root npm ci).
+      # It has no lockfile yet; once one is generated and committed, switch
+      # this to `npm ci` for reproducible installs.
+      - name: Install infra dependencies
+        run: npm install --no-audit --no-fund
+        working-directory: infra
+      - name: Typecheck infra
+        run: npx tsc --noEmit
+        working-directory: infra
+      - name: Synthesize CDK stacks
+        run: npx cdk synth
+        working-directory: infra
+      - name: Test infra
+        run: npm test
+        working-directory: infra

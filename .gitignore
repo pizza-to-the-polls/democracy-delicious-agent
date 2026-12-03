@@ -1,6 +1,12 @@
 node_modules
 dist/
 coverage/
+
+# CDK infrastructure (infra/ is a standalone package)
+infra/node_modules/
+infra/cdk.out/
+infra/dist/
+infra/*.tsbuildinfo
 .env
 .env.*
 !.env.example

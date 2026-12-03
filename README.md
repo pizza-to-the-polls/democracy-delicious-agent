@@ -192,6 +192,22 @@ That helper creates the setup issue from `docs/bootstrap-issue.md` using the Git
 
 Non-secret configuration is in [`config/agent.yml`](config/agent.yml). Runtime data is stored under `~/PizzaAgent` and is excluded from Git.
 
+## Cloud infrastructure (`infra/`)
+
+The cloud-dispatch AWS foundation lives in [`infra/`](infra/) — a standalone CDK v2 (TypeScript) package, independent of the root npm project:
+
+```bash
+cd infra
+npm install     # or npm ci once a lockfile is committed
+npm run build   # strict typecheck of the CDK app
+npm run synth   # cdk synth (no credentials or deployment required)
+npm test        # CDK assertion tests
+```
+
+The stack targets `us-west-2` and contains: a private-isolated VPC (no NAT, no public subnets) with VPC endpoints for ECR, Secrets Manager, and CloudWatch Logs; a Fargate ECS cluster (`cloud-dispatch`); an immutable ECR repository for the worker image; least-privilege IAM (execution role, shared task role, per-class worker role placeholder — Secrets Manager reads scoped to `ptp/prod/dispatch/*`); the `/dispatch/worker` and `/dispatch/dispatcher` log groups; and an SSM parameter (`/ptp/infra/cloud-dispatch/vpc-id`) for downstream stacks.
+
+Deploy is human-gated (ptp-admin): CI only synthesizes and assertion-tests the template. There are no secrets in code or stack outputs.
+
 ## Current status
 
 Implemented:
@@ -219,6 +235,7 @@ Implemented:
 - linked issue label management
 - test suite (59 tests, 0 failures)
 - bootstrap issue template
+- CDK infrastructure skeleton for cloud dispatch (`infra/`): VPC, ECS cluster, ECR, task roles, log groups — synth + assertion tests only, deploy remains human-gated
 
 Not enabled yet:
 

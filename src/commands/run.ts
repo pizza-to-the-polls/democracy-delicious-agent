@@ -6,6 +6,7 @@ import { GitHubClient } from "../github/client.js";
 import { expandHome } from "../config.js";
 import { runWork } from "./work.js";
 import { StateStore } from "../state.js";
+import { discoverCandidates } from "../dispatcher/discovery.js";
 
 export interface RunAutoDeps {
   client?: GitHubClient;
@@ -62,52 +63,9 @@ export async function runAuto(
         (r) => r !== "pizza-to-the-polls/democracy-delicious-agent",
       );
 
-  // Collect all agent:ready issues across repos.
-  const candidates: Array<{
-    repository: string;
-    number: number;
-    title: string;
-    integrationBranch: string;
-  }> = [];
-
-  for (const repo of repos) {
-    // Fetch open PRs once per repo (not per issue) to avoid N+1 API calls.
-    const openPRs = await client.listOpenPullRequests(repo);
-    // Search issues with agent:ready label.
-    const issues = await client.searchIssues(repo, ["agent:ready"]);
-    for (const issue of issues) {
-      // Determine the integration branch from issue labels or body hints.
-      let integrationBranch = "master";
-
-      for (const label of issue.labels) {
-        if (label.startsWith("branch:")) {
-          integrationBranch = label.slice(7);
-          break;
-        }
-      }
-
-      if (integrationBranch === "master" && issue.body) {
-        const match = issue.body.match(/[Ii]ntegration\s*branch:\s*(\S+)/);
-        if (match) integrationBranch = match[1];
-      }
-
-      // Check if there's already an open PR for this issue.
-      const alreadyWorking = openPRs.some(
-        (pr) =>
-          pr.headRefName.startsWith(`agent/${issue.number}-`) ||
-          (pr.title.includes(`#${issue.number}`) &&
-            pr.title.includes(issue.title.slice(0, 20))),
-      );
-      if (alreadyWorking) continue; // Skip — already being worked.
-
-      candidates.push({
-        repository: repo,
-        number: issue.number,
-        title: issue.title,
-        integrationBranch,
-      });
-    }
-  }
+  // Collect all agent:ready issues across repos — shared discovery, so the
+  // daemon and the cloud dispatcher see exactly the same backlog.
+  const candidates = await discoverCandidates(client, repos);
 
   const maxParallel = Math.max(1, options.maxParallel ?? 1);
 
@@ -124,33 +82,33 @@ export async function runAuto(
 
     if (options.dryRun) {
       console.log(
-        `Would work: ${candidate.repository}#${candidate.number} — ${candidate.title}`,
+        `Would work: ${candidate.repository}#${candidate.issueNumber} — ${candidate.title}`,
       );
       console.log(`Integration branch: ${candidate.integrationBranch}`);
       continue;
     }
 
     // ---- Locking ----
-    const locked = await lockFn(candidate.repository, candidate.number);
+    const locked = await lockFn(candidate.repository, candidate.issueNumber);
     if (!locked) {
-      console.log(`Skipping #${candidate.number} — locked by another daemon.`);
+      console.log(`Skipping #${candidate.issueNumber} — locked by another daemon.`);
       continue;
     }
 
     console.log(
-      `Auto-selected: ${candidate.repository}#${candidate.number} — ${candidate.title}`,
+      `Auto-selected: ${candidate.repository}#${candidate.issueNumber} — ${candidate.title}`,
     );
     console.log(`Integration branch: ${candidate.integrationBranch}`);
 
     // Check for existing state — auto-resume if work was already started.
-    const state = await store.load(candidate.repository, candidate.number);
+    const state = await store.load(candidate.repository, candidate.issueNumber);
 
     // Skip already-reviewed issues — they're done. Release the lock first:
     // holding it past the skip leaks the lock until this process exits
     // (the same-pid stale-lock reclaim can't take it back).
     if (state && state.phase === "reviewed") {
-      console.log(`Skipping #${candidate.number} — already reviewed.`);
-      await unlockFn(candidate.repository, candidate.number).catch(() => {});
+      console.log(`Skipping #${candidate.issueNumber} — already reviewed.`);
+      await unlockFn(candidate.repository, candidate.issueNumber).catch(() => {});
       continue;
     }
 
@@ -160,7 +118,7 @@ export async function runAuto(
     launched.push(() =>
       workFn(config, {
         repository: candidate.repository,
-        issueNumber: candidate.number,
+        issueNumber: candidate.issueNumber,
         dryRun: false,
         resume,
         reviewOnly: false,
@@ -170,7 +128,7 @@ export async function runAuto(
             : undefined,
       }).finally(() => {
         // Always release the lock when work finishes or fails.
-        unlockFn(candidate.repository, candidate.number).catch(() => {});
+        unlockFn(candidate.repository, candidate.issueNumber).catch(() => {});
       }),
     );
   }

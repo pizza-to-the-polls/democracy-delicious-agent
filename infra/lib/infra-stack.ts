@@ -22,7 +22,7 @@ import {
   PostgresEngineVersion,
   StorageType,
 } from "aws-cdk-lib/aws-rds";
-import { Secret } from "aws-cdk-lib/aws-secretsmanager";
+import { CfnSecret } from "aws-cdk-lib/aws-secretsmanager";
 import {
   ManagedPolicy,
   PolicyDocument,
@@ -144,11 +144,9 @@ export class InfraStack extends Stack {
       description: "HTTPS ingress from the dispatch VPC for its interface endpoints",
       allowAllOutbound: false,
     });
-    endpointSecurityGroup.addIngressRule(
-      Peer.ipv4(VPC_CIDR),
-      Port.tcp(443),
-      "Allow tasks in the dispatch VPC to reach the interface endpoints",
-    );
+    // No explicit addIngressRule here: InterfaceVpcEndpoint already allows
+    // its port from the whole VPC CIDR by default (its auto-rule shows up in
+    // synthesis as "from <vpc-cidr>:443"); adding a second would duplicate it.
 
     const endpointSubnets: SubnetSelection = { subnetType: SubnetType.PRIVATE_ISOLATED };
     const endpoints = [
@@ -378,7 +376,7 @@ export class InfraStack extends Stack {
       subnetIds: this.vpc.selectSubnets({ subnetType: SubnetType.PRIVATE_ISOLATED }).subnetIds,
     });
     this.redisCluster = new CfnCacheCluster(this, "DispatchQueueCache", {
-      cacheClusterName: "cloud-dispatch-queue",
+      clusterName: "cloud-dispatch-queue",
       engine: "redis",
       engineVersion: "7.1",
       cacheNodeType: "cache.t4g.small",
@@ -392,11 +390,14 @@ export class InfraStack extends Stack {
     // Manager under the dispatch prefix the task role may read. The secret is
     // created empty here and its value is populated by the human-gated deploy
     // — it is never committed to git or the environment.
-    new Secret(this, "RedisUrlSecret", {
-      secretName: `${DISPATCH_SECRETS_PREFIX}${REDIS_URL_SECRET_ID}`,
+    // CfnSecret, not the L2 Secret: the L2 emits `GenerateSecretString: {}`
+    // even with no generator configured — which GENERATES a random value at
+    // deploy time. This secret must stay EMPTY until the human-gated deploy
+    // sets the real connection string.
+    new CfnSecret(this, "RedisUrlSecret", {
+      name: `${DISPATCH_SECRETS_PREFIX}${REDIS_URL_SECRET_ID}`,
       description:
         "BullMQ Redis connection string for the cloud-dispatch queue. Value is set at deploy time by ptp-admin; never committed.",
-      generateSecretString: false,
     });
 
     // ---------------------------------------------------------------------
@@ -416,7 +417,7 @@ export class InfraStack extends Stack {
     });
     new StringParameter(this, "DbPortParameter", {
       parameterName: DISPATCH_DB_PORT_PARAMETER,
-      stringValue: this.database.instanceEndpoint.port,
+      stringValue: String(this.database.instanceEndpoint.port),
     });
     new StringParameter(this, "DbNameParameter", {
       parameterName: DISPATCH_DB_NAME_PARAMETER,

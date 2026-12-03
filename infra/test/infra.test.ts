@@ -326,11 +326,15 @@ function findSecurityGroup(
  */
 function ingressRulesFor(template: Template, sgLogicalId: string): Record<string, unknown>[] {
   const rules: Record<string, unknown>[] = [];
-  for (const sg of resourceProperties(template, "AWS::EC2::SecurityGroup")) {
-    for (const rule of (sg["SecurityGroupIngress"] ?? []) as Record<string, unknown>[]) {
-      if (referencedLogicalId(rule["SourceSecurityGroupId"]) === sgLogicalId) {
-        rules.push(rule);
-      }
+  for (const [logicalId, resource] of Object.entries(
+    template.findResources("AWS::EC2::SecurityGroup"),
+  )) {
+    // Inline rules belong to the SG resource that contains them — the
+    // target SG's id is the container, never the rule's Source.
+    if (logicalId !== sgLogicalId) continue;
+    const props = (resource as ResourceShape).Properties ?? {};
+    for (const rule of (props["SecurityGroupIngress"] ?? []) as Record<string, unknown>[]) {
+      rules.push(rule);
     }
   }
   for (const resource of Object.values(template.findResources("AWS::EC2::SecurityGroupIngress"))) {
@@ -534,8 +538,12 @@ test("database and cache security groups allow no outbound traffic", () => {
     ["cache", CACHE_SECURITY_GROUP_DESCRIPTION],
   ] as const) {
     const sg = findSecurityGroup(template, description);
-    const egress = (sg.props["SecurityGroupEgress"] ?? []) as unknown[];
-    assert.equal(egress.length, 0, `${name} security group must allow no outbound traffic`);
+    const egress = (sg.props["SecurityGroupEgress"] ?? []) as Record<string, unknown>[];
+    // allowAllOutbound:false renders as CDK's deny-all sentinel rule
+    // (255.255.255.255/32, ICMP 252-86 "Disallow all traffic"), not an empty
+    // list — assert exactly that sentinel and nothing else.
+    assert.equal(egress.length, 1, `${name} security group must carry only the deny-all sentinel`);
+    assert.equal(egress[0]!["CidrIp"], "255.255.255.255/32", `${name} egress must be the deny-all sentinel, not real traffic`);
   }
 });
 

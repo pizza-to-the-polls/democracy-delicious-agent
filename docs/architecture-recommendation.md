@@ -315,6 +315,22 @@ on the ops laptop.)
 - Bull Board mounted at `/admin/queues`.
 - PBT on the ported guards + webhook idempotency (§3.9); fixtures port as
   seeds alongside the generated cases.
+- **Donation/comms cluster collapses into the Stripe handler** (added
+  2026-12-05, from the Pro-750 task-usage audit): the Zapier donation
+  workflows (`release-count` hourly drain, `track-donations` counter
+  increments, `email-gifts`, crust-club flows) re-derive donation + gift
+  metadata from a *second* Stripe webhook — pizzabase already stores both
+  (`Donation` entity, `gift` as `"name <email>"` from payment metadata).
+  Port = the Fastify Stripe event handler plus one repeatable BullMQ job
+  posting the #feed-donations summary from the DB; no counter state to
+  migrate.
+- **Agent comms off Zapier MCP** (added 2026-12-05): the agent fleet's own
+  Slack/Help Scout reads and posts go through Zapier MCP execute actions,
+  which bill as plan tasks — during the 2026-12 audit this was ~10–15
+  tasks/day, second only to the donation cron. Migrate the agent skills
+  (Slack via a dedicated app token, HS via its API; creds in Secrets
+  Manager / OS keychain per host) BEFORE cancelling Zapier, or the agents
+  keep the meter running with zero workflows left.
 
 ### Phase 4: Migrate Public API Routes (route by route)
 - Read-only GETs first: `/totals`, `/orders`, `/locations`, `/trucks`.
@@ -325,7 +341,9 @@ on the ops laptop.)
 ### Phase 5: Decommission
 - Delete Lambda pizzabase.
 - Cancel Retool subscription.
-- Cancel Zapier paid zaps.
+- Cancel Zapier paid zaps (precondition: Phase 3's agent-comms migration
+  done — agent MCP execute actions alone were ~10–15 tasks/day in Dec 2026,
+  enough to keep a paid plan alive with no workflows left).
 - Remove `typeorm-aurora-data-api-driver` dependency.
 
 ---
